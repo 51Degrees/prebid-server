@@ -16,6 +16,7 @@ import (
 	"github.com/prebid/prebid-server/v4/exchange/entities"
 	"github.com/prebid/prebid-server/v4/openrtb_ext"
 	"github.com/prebid/prebid-server/v4/prebid_cache_client"
+	"github.com/prebid/prebid-server/v4/tdl"
 	"github.com/prebid/prebid-server/v4/util/jsonutil"
 )
 
@@ -56,11 +57,37 @@ func (d *DebugLog) BuildCacheString() {
 	d.CacheString = fmt.Sprintf("%s<Log>%s%s%s</Log>", xml.Header, d.Data.Request, d.Data.Headers, d.Data.Response)
 }
 
+// debugLogWithheld stands in for debug data the TDL rule can't judge.
+const debugLogWithheld = "[left out by the TDL rule]"
+
+// applyTDL applies the TDL rule to the request and response the debug log
+// puts in Prebid Cache. The log is read back by its cache key, which reaches
+// the client and, through the VAST cache ID it shares, the ad server, so no
+// reader is known to be paired for any TDL. Every labeled element is left
+// out, and data that may hold a label but isn't JSON is left out whole.
+func (d *DebugLog) applyTDL() {
+	receiver := tdl.NewHandOff(nil, "").Receiver("")
+	d.Data.Request = withoutLabels(receiver, d.Data.Request)
+	d.Data.Response = withoutLabels(receiver, d.Data.Response)
+}
+
+func withoutLabels(receiver *tdl.Receiver, data string) string {
+	if data == "" || !tdl.MayHoldLabel([]byte(data)) {
+		return data
+	}
+	out, err := receiver.Body([]byte(data))
+	if err != nil {
+		return debugLogWithheld
+	}
+	return string(out)
+}
+
 func IsDebugOverrideEnabled(debugHeader, configOverrideToken string) bool {
 	return configOverrideToken != "" && debugHeader == configOverrideToken
 }
 
 func (d *DebugLog) PutDebugLogError(cache prebid_cache_client.Client, timeout int, errors []error) error {
+	d.applyTDL()
 	if len(d.Data.Response) == 0 && len(errors) == 0 {
 		d.Data.Response = "No response or errors created"
 	}
@@ -291,6 +318,7 @@ func (a *auction) doCache(ctx context.Context, cache prebid_cache_client.Client,
 
 	if len(toCache) > 0 && debugLog != nil && debugLog.DebugEnabledOrOverridden {
 		debugLog.CacheKey = hbCacheID
+		debugLog.applyTDL()
 		debugLog.BuildCacheString()
 		if jsonBytes, err := jsonutil.Marshal(debugLog.CacheString); err == nil {
 			toCache = append(toCache, prebid_cache_client.Cacheable{

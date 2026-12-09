@@ -3,6 +3,7 @@ package exchange
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"github.com/prebid/prebid-server/v4/metrics"
 	metricsConfig "github.com/prebid/prebid-server/v4/metrics/config"
 	"github.com/prebid/prebid-server/v4/openrtb_ext"
+	"github.com/prebid/prebid-server/v4/prebid_cache_client"
 	"github.com/prebid/prebid-server/v4/tdl"
 	"github.com/prebid/prebid-server/v4/util/jsonutil"
 	"github.com/stretchr/testify/assert"
@@ -495,5 +497,60 @@ func TestTDLTimeoutNotification(t *testing.T) {
 		assert.NotContains(t, string(body), "51degrees.com")
 	case <-time.After(2 * time.Second):
 		t.Fatal("no timeout notification sent")
+	}
+}
+
+func TestTDLDebugLogPutInPrebidCache(t *testing.T) {
+	labeled := `{"id":"req","user":{"eids":[{"source":"51degrees.com","ext":{"tdl":["` + tdlTestTDL + `"]}},{"source":"id5-sync.com"}]}}`
+	testCases := []struct {
+		name             string
+		request          string
+		response         string
+		expectedContains []string
+		expectedMissing  []string
+	}{
+		{
+			name:             "labeled-request-and-response",
+			request:          labeled,
+			response:         `{"debug":{"resolvedrequest":` + labeled + `}}`,
+			expectedContains: []string{"id5-sync.com"},
+			expectedMissing:  []string{"51degrees.com", tdlTestTDL},
+		},
+		{
+			name:             "nothing-labeled",
+			request:          `{"id":"req","user":{"eids":[{"source":"51degrees.com"}]}}`,
+			response:         `{"debug":{}}`,
+			expectedContains: []string{"51degrees.com"},
+		},
+		{
+			name:             "not-json-that-may-hold-a-label",
+			request:          `id=req&"tdl"=x`,
+			expectedContains: []string{debugLogWithheld},
+			expectedMissing:  []string{`"tdl"=x`},
+		},
+		{
+			name:             "request-itself-labeled",
+			request:          `{"id":"req","ext":{"tdl":["` + tdlTestTDL + `"]}}`,
+			expectedContains: []string{debugLogWithheld},
+			expectedMissing:  []string{tdlTestTDL},
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			cache := &mockCache{}
+			debugLog := DebugLog{Enabled: true, DebugEnabledOrOverridden: true, CacheType: prebid_cache_client.TypeXML,
+				Data: DebugData{Request: test.request, Response: test.response}}
+			require.NoError(t, debugLog.PutDebugLogError(cache, 100, []error{errors.New("an error")}))
+			require.Len(t, cache.items, 1)
+			put := string(cache.items[0].Data)
+			for _, s := range test.expectedContains {
+				assert.Contains(t, put, strings.ReplaceAll(strings.ReplaceAll(s, `"`, `\"`), "&", `&`))
+			}
+			for _, s := range test.expectedMissing {
+				assert.NotContains(t, put, s)
+				assert.NotContains(t, put, strings.ReplaceAll(s, `"`, `\"`))
+			}
+		})
 	}
 }
