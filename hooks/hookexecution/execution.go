@@ -71,16 +71,24 @@ func executeGroup[H any, P any](
 	rejected := make(chan struct{})
 	resp := make(chan hookResponse[P], len(group.Hooks))
 
-	versions := newTDLPayloads(executionCtx.tdl, executionCtx.account, payload)
-	modules := make([]string, len(group.Hooks))
-	for i, hook := range group.Hooks {
-		modules[i] = hook.Module
+	// The TDL rule decides what each module gets. Where the payload holds
+	// no label, every module gets the payload itself.
+	var modulePayloads []P
+	var called []bool
+	if versions := newTDLPayloads(executionCtx.tdl, executionCtx.account, payload); versions != nil {
+		modules := make([]string, len(group.Hooks))
+		for i, hook := range group.Hooks {
+			modules[i] = hook.Module
+		}
+		modulePayloads, called = groupPayloads(versions, modules, payload)
 	}
-	modulePayloads, called := groupPayloads(versions, modules, payload)
 	for i, hook := range group.Hooks {
 		mCtx := executionCtx.getModuleContext(hook.Module)
 		mCtx.HookImplCode = hook.Code
-		modulePayload, ok := modulePayloads[i], called[i]
+		modulePayload, ok := payload, true
+		if modulePayloads != nil {
+			modulePayload, ok = modulePayloads[i], called[i]
+		}
 		if !ok {
 			// The module may get none of the payload, so its hook isn't called.
 			continue

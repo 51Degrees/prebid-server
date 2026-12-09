@@ -57,17 +57,19 @@ type tdlPayloads struct {
 	versions map[any]*openrtb_ext.RequestWrapper
 }
 
+// It returns nil where the payload holds no label, so every module gets the
+// payload itself and the group runs as it does without the rule.
 func newTDLPayloads[P any](settings *tdlSettings, account *config.Account, payload P) *tdlPayloads {
 	if settings == nil {
 		settings = &tdlSettings{}
 	}
-	t := &tdlPayloads{settings: settings, account: account}
 	switch p := any(&payload).(type) {
 	case hookstage.RequestUpdater:
 		rw := p.GetBidderRequestPayload()
 		if rw == nil || rw.BidRequest == nil {
-			return t
+			return nil
 		}
+		t := &tdlPayloads{settings: settings, account: account}
 		if err := rw.RebuildRequest(); err != nil {
 			return t.unjudged()
 		}
@@ -76,13 +78,27 @@ func newTDLPayloads[P any](settings *tdlSettings, account *config.Account, paylo
 		if err != nil {
 			return t.unjudged()
 		}
-		if labeled {
-			t.request = rw
+		if !labeled {
+			return nil
 		}
+		t.request = rw
+		return t
 	case *hookstage.RawAuctionRequestPayload:
-		t.scanBody(*p)
+		return newBodyPayloads(settings, account, *p)
 	case *hookstage.EntrypointPayload:
-		t.scanBody(p.Body)
+		return newBodyPayloads(settings, account, p.Body)
+	}
+	return nil
+}
+
+func newBodyPayloads(settings *tdlSettings, account *config.Account, body []byte) *tdlPayloads {
+	if !tdl.MayHoldLabel(body) {
+		return nil
+	}
+	t := &tdlPayloads{settings: settings, account: account}
+	t.scanBody(body)
+	if t.request == nil && t.body == nil {
+		return nil
 	}
 	return t
 }
@@ -119,7 +135,7 @@ func (t *tdlPayloads) unjudged() *tdlPayloads {
 // forModule returns the payload the module gets, and false where the
 // module may get none of it, so its hook is not called.
 func forModule[P any](t *tdlPayloads, module string, payload P) (P, bool) {
-	if t.request == nil && t.body == nil {
+	if t == nil || (t.request == nil && t.body == nil) {
 		return payload, true
 	}
 	if t.handOff == nil {
@@ -283,12 +299,16 @@ func handleHookMutationsOnVersion[P any](
 		data = b
 	case *hookstage.RawAuctionRequestPayload:
 		data = *p
-		publisher = tdl.PublisherDomainJSON(data)
 	case *hookstage.EntrypointPayload:
 		data = p.Body
-		publisher = tdl.PublisherDomainJSON(data)
 	default:
 		return payload, false
+	}
+	if rw == nil {
+		if !tdl.MayHoldLabel(data) {
+			return payload, false
+		}
+		publisher = tdl.PublisherDomainJSON(data)
 	}
 
 	h := tdl.NewHandOff(settings.pairs, publisher)

@@ -24,8 +24,13 @@ var (
 	}
 )
 
-// mayHoldLabel reports whether JSON bytes might hold a tdl key. It never
-// misses one, so false means the bytes hold no label and need no parsing.
+// MayHoldLabel reports whether JSON bytes might hold a tdl key, by a byte
+// search. It never misses one, so false means the bytes hold no label and
+// need no parsing.
+func MayHoldLabel(b []byte) bool {
+	return mayHoldLabel(b)
+}
+
 func mayHoldLabel(b []byte) bool {
 	if bytes.Contains(b, quotedLabelKey) {
 		return true
