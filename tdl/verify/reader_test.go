@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -763,4 +764,78 @@ func TestFetchesPerCycleLimitCountsOnlyFetches(t *testing.T) {
 	require.NoError(t, r.Run())
 	require.NoError(t, r.Run())
 	assert.True(t, r.Paired(testTDL, testReceiver, testPublisher))
+}
+
+// manyPartiesServer publishes, for testTDL, three receivers and three
+// publishers that all name each other, with lists that are kept for one
+// second, so that a cycle two seconds later fetches them again.
+func manyPartiesServer(t *testing.T) (*stubServer, []string, []string) {
+	s := newStubServer(t)
+	receivers := []string{"r1.example", "r2.example", "r3.example"}
+	publishers := []string{"p1.example", "p2.example", "p3.example"}
+	path := "/.well-known/tdl-verify/ex.io/eu-ads-v1.txt"
+	for _, r := range receivers {
+		s.set(r+"/.well-known/tdl-verify/index.txt", ok(testTDL+"\n", "max-age=1"))
+		s.set(r+path, ok(strings.Join(publishers, "\n")+"\n", "max-age=1"))
+	}
+	for _, p := range publishers {
+		s.set(p+path, ok(strings.Join(receivers, "\n")+"\n", "max-age=1"))
+	}
+	return s, receivers, publishers
+}
+
+func pairsHeld(r *Reader, receivers, publishers []string) []string {
+	var held []string
+	for _, receiver := range receivers {
+		for _, publisher := range publishers {
+			if r.Paired(testTDL, receiver, publisher) {
+				held = append(held, receiver+" "+publisher)
+			}
+		}
+	}
+	return held
+}
+
+func TestFetchLimitLeavesOutTheSameLists(t *testing.T) {
+	// 3 indexes, 3 receiver lists and 3 publisher lists: a limit of 7 leaves
+	// out 2 publisher lists, the last in sorted order.
+	s, receivers, publishers := manyPartiesServer(t)
+	clock := &fakeClock{now: time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)}
+	r := newReader(s.client(), func() []string { return receivers }, 24*time.Hour, clock.Now, WithLimits(0, 7))
+	t.Cleanup(r.Stop)
+	clock.onAdvance = r.tickClock
+	var logged []string
+	r.logf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+
+	expected := []string{"r1.example p1.example", "r2.example p1.example", "r3.example p1.example"}
+	for cycle := 0; cycle < 5; cycle++ {
+		require.NoError(t, r.Run())
+		assert.Equal(t, expected, pairsHeld(r, receivers, publishers), "cycle %d", cycle)
+		clock.advance(2 * time.Second)
+	}
+
+	require.Len(t, logged, 5, "the left-out lists are logged once per cycle")
+	assert.Contains(t, logged[0], "left out 2 indexes and lists")
+	assert.Contains(t, logged[0], "p2.example list for "+testTDL)
+	assert.Contains(t, logged[0], "p3.example list for "+testTDL)
+	assert.NotContains(t, logged[0], "p1.example")
+
+	// A new reader with the same lists and limit holds the same pairs.
+	other := newReader(s.client(), func() []string { return receivers }, 24*time.Hour, clock.Now, WithLimits(0, 7))
+	t.Cleanup(other.Stop)
+	other.logf = func(string, ...any) {}
+	require.NoError(t, other.Run())
+	assert.Equal(t, expected, pairsHeld(other, receivers, publishers))
+}
+
+func TestNothingLoggedWithinTheFetchLimit(t *testing.T) {
+	s, receivers, publishers := manyPartiesServer(t)
+	clock := &fakeClock{now: time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)}
+	r := newReader(s.client(), func() []string { return receivers }, 24*time.Hour, clock.Now, WithLimits(0, 9))
+	t.Cleanup(r.Stop)
+	var logged []string
+	r.logf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	require.NoError(t, r.Run())
+	assert.Len(t, pairsHeld(r, receivers, publishers), 9)
+	assert.Empty(t, logged)
 }

@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +66,7 @@ type Reader struct {
 	maxListBytes      int
 	maxFetches        int64
 	now               func() time.Time
+	logf              func(format string, args ...any)
 
 	// pairs is replaced whole at the end of each cycle, so Paired reads it
 	// without a lock.
@@ -147,6 +149,7 @@ func newReader(client *http.Client, domains func() []string, noHeadersLifetime t
 		fetchTimeout:      fetchTimeoutSeconds * time.Second,
 		maxListBytes:      DefaultMaxListBytes,
 		maxFetches:        DefaultMaxFetchesPerCycle,
+		logf:              logger.Warnf,
 		now:               now,
 		copies:            make(map[string]*heldCopy),
 		ctx:               ctx,
@@ -229,7 +232,7 @@ func (r *Reader) Run() error {
 	r.runMu.Lock()
 	defer r.runMu.Unlock()
 
-	cycle := &cycle{reader: r, results: make(map[string]result)}
+	cycle := &cycle{reader: r, results: make(map[string]result), now: r.now(), budget: r.maxFetches}
 
 	var receivers []string
 	if r.domains != nil {
@@ -280,6 +283,10 @@ func (r *Reader) Run() error {
 	r.tickClock()
 	r.pairs.Store(set)
 	r.dropUnused(cycle.results)
+	if len(cycle.skipped) > 0 {
+		r.logf("TDL Verify: the limit of %d fetches per cycle left out %d indexes and lists, which name no party this cycle: %s",
+			r.maxFetches, len(cycle.skipped), strings.Join(skippedNames(cycle.skipped), ", "))
+	}
 
 	logger.Infof("TDL Verify: %d receivers, %d fetches, %d failed, %d over the fetch limit, %d pairs",
 		len(receivers), cycle.fetches.Load(), cycle.failures.Load(), cycle.overLimit.Load(), len(set.pairs))
@@ -344,49 +351,114 @@ type cycle struct {
 	fetches   atomic.Int64
 	failures  atomic.Int64
 	overLimit atomic.Int64
+	// now is the cycle's single time, budget the fetches it may still make,
+	// and skipped the addresses the limit left out, in order.
+	now     time.Time
+	budget  int64
+	skipped []string
 }
 
 // resolveAll resolves each address not already resolved in this cycle,
 // running up to maxConcurrentFetches at once.
+//
+// Which addresses are fetched is fixed before any fetch starts, so that the
+// fetch limit leaves out the same addresses whenever the same lists are
+// read. The stages of a cycle run in reading order (indexes, then the
+// receivers' lists, then the publishers' lists), and within a stage the
+// addresses are taken in sorted order, which is by domain and then by TDL.
+// An address with a copy within its lifetime needs no fetch and uses none
+// of the limit.
 func (c *cycle) resolveAll(addresses []string) {
-	todo := make(map[string]struct{}, len(addresses))
+	todo := make([]string, 0, len(addresses))
+	seen := make(map[string]struct{}, len(addresses))
 	for _, address := range addresses {
-		if _, done := c.results[address]; !done {
-			todo[address] = struct{}{}
+		if _, done := c.results[address]; done {
+			continue
+		}
+		if _, repeat := seen[address]; repeat {
+			continue
+		}
+		seen[address] = struct{}{}
+		todo = append(todo, address)
+	}
+	sort.Strings(todo)
+
+	mayFetch := make([]bool, len(todo))
+	for i, address := range todo {
+		if c.heldWithinLifetime(address) {
+			continue
+		}
+		if c.budget > 0 {
+			c.budget--
+			mayFetch[i] = true
+		} else {
+			c.skipped = append(c.skipped, address)
 		}
 	}
+
 	slots := make(chan struct{}, maxConcurrentFetches)
 	var wg sync.WaitGroup
-	for address := range todo {
+	for i, address := range todo {
 		slots <- struct{}{}
 		wg.Add(1)
-		go func(address string) {
+		go func(address string, mayFetch bool) {
 			defer func() { <-slots; wg.Done() }()
-			res := c.resolve(address)
+			res := c.resolve(address, mayFetch)
 			c.mu.Lock()
 			c.results[address] = res
 			c.mu.Unlock()
-		}(address)
+		}(address, mayFetch[i])
 	}
 	wg.Wait()
+}
+
+func (c *cycle) heldWithinLifetime(address string) bool {
+	r := c.reader
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	held := r.copies[address]
+	return held != nil && c.now.Before(held.expiresAt)
+}
+
+// skippedNames writes each address the fetch limit left out as its domain
+// and what it is, the index or a TDL's list.
+func skippedNames(addresses []string) []string {
+	names := make([]string, len(addresses))
+	for i, address := range addresses {
+		rest := strings.TrimPrefix(address, "https://")
+		domain, path, _ := strings.Cut(rest, "/")
+		what := strings.TrimPrefix("/"+path, wellKnownPath)
+		if what == indexFileName {
+			what = "index"
+		} else {
+			what = "list for https://" + what
+		}
+		names[i] = domain + " " + what
+	}
+	return names
 }
 
 // resolve applies TDL Verify's reading rules to one address. A copy within
 // its lifetime is used without a fetch. A 200 replaces the copy, and a 404
 // or 410 discards it and names nothing. On a failed fetch, a copy within its
 // stale-if-error time stands in, and otherwise the address names nothing.
-func (c *cycle) resolve(address string) result {
+//
+// mayFetch is false where the fetch limit leaves the address out, which is
+// a failed fetch. The cycle's single time decides whether a copy is within
+// its lifetime, as it did when the fetches were chosen.
+func (c *cycle) resolve(address string, mayFetch bool) result {
 	r := c.reader
 	r.cacheMu.Lock()
 	held := r.copies[address]
 	r.cacheMu.Unlock()
 
-	if held != nil && r.now().Before(held.expiresAt) {
+	if held != nil && c.now.Before(held.expiresAt) {
 		return held.result(held.expiresAt)
 	}
 
 	outcome, body, header := failed, []byte(nil), http.Header(nil)
-	if c.fetches.Add(1) <= r.maxFetches {
+	if mayFetch {
+		c.fetches.Add(1)
 		outcome, body, header = r.fetch(address)
 	} else {
 		c.overLimit.Add(1)
