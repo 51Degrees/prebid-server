@@ -3,6 +3,7 @@ package hookexecution
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -97,12 +98,22 @@ func TestTDLHooksPairedAndUnpaired(t *testing.T) {
 	seen := runProcessedAuctionGroup(t, hookTestSettings(), rw, "paired", "unpaired1", "unpaired2", "nodomain")
 
 	require.Len(t, seen, 4)
-	assert.Same(t, rw, seen["paired"], "the paired module gets the request itself")
-	assert.Len(t, seen["unpaired1"].User.EIDs, 1)
-	assert.Equal(t, "id5-sync.com", seen["unpaired1"].User.EIDs[0].Source)
-	assert.Same(t, seen["unpaired1"], seen["unpaired2"], "unpaired modules share one version")
-	assert.Same(t, seen["unpaired1"], seen["nodomain"], "a module with no domain is unpaired")
+	assert.Len(t, seen["paired"].User.EIDs, 2, "the paired module gets every element")
+	for _, module := range []string{"unpaired1", "unpaired2", "nodomain"} {
+		require.Len(t, seen[module].User.EIDs, 1, module)
+		assert.Equal(t, "id5-sync.com", seen[module].User.EIDs[0].Source, module)
+	}
 	assert.Len(t, rw.User.EIDs, 2, "the request itself is unchanged")
+
+	// The modules get different versions, so each gets its own full copy.
+	assert.NotSame(t, rw, seen["paired"])
+	assert.NotSame(t, seen["unpaired1"], seen["unpaired2"])
+	assert.NotSame(t, seen["unpaired1"].User, seen["unpaired2"].User)
+
+	// Where every module gets the same version nothing is copied.
+	unpairedOnly := runProcessedAuctionGroup(t, hookTestSettings(), rw, "unpaired1", "unpaired2", "nodomain")
+	assert.Same(t, unpairedOnly["unpaired1"], unpairedOnly["unpaired2"], "unpaired modules share one version")
+	assert.Same(t, unpairedOnly["unpaired1"], unpairedOnly["nodomain"], "a module with no domain is unpaired")
 }
 
 func TestTDLHooksNothingLabeled(t *testing.T) {
@@ -163,4 +174,151 @@ func TestTDLHooksAccountWithholding(t *testing.T) {
 
 	assert.Len(t, seen["paired"].User.EIDs, 1)
 	assert.Same(t, seen["paired"], seen["unpaired1"])
+}
+
+// writingHook writes a labeled element into its payload in place, which
+// the hook contract doesn't allow, and readingHook reads its own payload
+// after that write.
+type writingHook struct{ written chan struct{} }
+
+func (h writingHook) HandleProcessedAuctionHook(_ context.Context, _ hookstage.ModuleInvocationContext, p hookstage.ProcessedAuctionRequestPayload) (hookstage.HookResult[hookstage.ProcessedAuctionRequestPayload], error) {
+	p.Request.Site.Content = &openrtb2.Content{Data: []openrtb2.Data{{ID: "written", Ext: json.RawMessage(`{"tdl":["` + hookTestTDL + `"]}`)}}}
+	close(h.written)
+	return hookstage.HookResult[hookstage.ProcessedAuctionRequestPayload]{}, nil
+}
+
+type readingHook struct {
+	written chan struct{}
+	seen    **openrtb2.Content
+}
+
+func (h readingHook) HandleProcessedAuctionHook(_ context.Context, _ hookstage.ModuleInvocationContext, p hookstage.ProcessedAuctionRequestPayload) (hookstage.HookResult[hookstage.ProcessedAuctionRequestPayload], error) {
+	<-h.written
+	*h.seen = p.Request.Site.Content
+	return hookstage.HookResult[hookstage.ProcessedAuctionRequestPayload]{}, nil
+}
+
+func TestTDLHooksInPlaceWriteNotSeenByUnpairedModule(t *testing.T) {
+	rw := &openrtb_ext.RequestWrapper{BidRequest: hookTestRequest(true)}
+	written := make(chan struct{})
+	var seen *openrtb2.Content
+	group := hooks.Group[hookstage.ProcessedAuctionRequest]{Timeout: time.Second, Hooks: []hooks.HookWrapper[hookstage.ProcessedAuctionRequest]{
+		{Module: "vendor.paired", Code: "w", Hook: writingHook{written: written}},
+		{Module: "vendor.unpaired1", Code: "r", Hook: readingHook{written: written, seen: &seen}},
+	}}
+	handler := func(ctx context.Context, mCtx hookstage.ModuleInvocationContext, hook hookstage.ProcessedAuctionRequest, p hookstage.ProcessedAuctionRequestPayload) (hookstage.HookResult[hookstage.ProcessedAuctionRequestPayload], error) {
+		return hook.HandleProcessedAuctionHook(ctx, mCtx, p)
+	}
+	execCtx := executionContext{tdl: hookTestSettings(), moduleContexts: &moduleContexts{ctxs: map[string]*hookstage.ModuleContext{}}}
+	executeGroup(execCtx, group, hookstage.ProcessedAuctionRequestPayload{Request: rw}, handler, &metricsConfig.NilMetricsEngine{})
+
+	assert.Nil(t, seen, "the unpaired module doesn't see the paired module's write")
+	assert.Nil(t, rw.Site.Content, "an in-place write to a copy doesn't reach the request")
+}
+
+// mutatingHook returns mutations that record what they read and change the
+// payload.
+type mutatingHook struct {
+	read   *[]string
+	mutate func(rw *openrtb_ext.RequestWrapper)
+}
+
+func (h mutatingHook) HandleProcessedAuctionHook(_ context.Context, _ hookstage.ModuleInvocationContext, _ hookstage.ProcessedAuctionRequestPayload) (hookstage.HookResult[hookstage.ProcessedAuctionRequestPayload], error) {
+	result := hookstage.HookResult[hookstage.ProcessedAuctionRequestPayload]{}
+	result.ChangeSet.AddMutation(func(p hookstage.ProcessedAuctionRequestPayload) (hookstage.ProcessedAuctionRequestPayload, error) {
+		for _, eid := range p.Request.User.EIDs {
+			*h.read = append(*h.read, eid.Source)
+		}
+		h.mutate(p.Request)
+		return p, nil
+	}, hookstage.MutationUpdate, "bidrequest", "user")
+	return result, nil
+}
+
+func TestTDLHooksMutationsRunOnTheModulesVersion(t *testing.T) {
+	testCases := []struct {
+		name            string
+		mutate          func(rw *openrtb_ext.RequestWrapper)
+		expectedSources []string
+		expectedPage    string
+		expectWarning   bool
+	}{
+		{
+			name:            "plain-change",
+			mutate:          func(rw *openrtb_ext.RequestWrapper) { rw.Site.Page = "changed" },
+			expectedSources: []string{"51degrees.com", "id5-sync.com"},
+			expectedPage:    "changed",
+		},
+		{
+			name: "change-beside-a-left-out-element",
+			mutate: func(rw *openrtb_ext.RequestWrapper) {
+				rw.User.EIDs = append(rw.User.EIDs, openrtb2.EID{Source: "new.example", UIDs: []openrtb2.UID{{ID: "z"}}})
+			},
+			expectedSources: []string{"51degrees.com", "id5-sync.com", "new.example"},
+		},
+		{
+			name:            "deletion",
+			mutate:          func(rw *openrtb_ext.RequestWrapper) { rw.User.EIDs = nil },
+			expectedSources: []string{"51degrees.com"},
+		},
+		{
+			name:            "container-holding-a-left-out-element-replaced",
+			mutate:          func(rw *openrtb_ext.RequestWrapper) { rw.User = nil },
+			expectedSources: []string{"51degrees.com"},
+			expectWarning:   true,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			rw := &openrtb_ext.RequestWrapper{BidRequest: hookTestRequest(true)}
+			var read []string
+			group := hooks.Group[hookstage.ProcessedAuctionRequest]{Timeout: time.Second, Hooks: []hooks.HookWrapper[hookstage.ProcessedAuctionRequest]{
+				{Module: "vendor.unpaired1", Code: "m", Hook: mutatingHook{read: &read, mutate: test.mutate}},
+			}}
+			handler := func(ctx context.Context, mCtx hookstage.ModuleInvocationContext, hook hookstage.ProcessedAuctionRequest, p hookstage.ProcessedAuctionRequestPayload) (hookstage.HookResult[hookstage.ProcessedAuctionRequestPayload], error) {
+				return hook.HandleProcessedAuctionHook(ctx, mCtx, p)
+			}
+			execCtx := executionContext{tdl: hookTestSettings(), moduleContexts: &moduleContexts{ctxs: map[string]*hookstage.ModuleContext{}}}
+			outcome, payload, _, reject := executeGroup(execCtx, group, hookstage.ProcessedAuctionRequestPayload{Request: rw}, handler, &metricsConfig.NilMetricsEngine{})
+			require.Nil(t, reject)
+
+			assert.Equal(t, []string{"id5-sync.com"}, read, "the mutation reads only the module's version")
+			require.NotNil(t, payload.Request.User)
+			var sources []string
+			for _, eid := range payload.Request.User.EIDs {
+				sources = append(sources, eid.Source)
+			}
+			assert.Equal(t, test.expectedSources, sources)
+			if test.expectedPage != "" {
+				assert.Equal(t, test.expectedPage, payload.Request.Site.Page)
+			}
+			assert.Same(t, rw, payload.Request, "the wrapper is changed in place")
+
+			require.Len(t, outcome.InvocationResults, 1)
+			warned := false
+			for _, w := range outcome.InvocationResults[0].Warnings {
+				if strings.Contains(w, "TDL") {
+					warned = true
+				}
+			}
+			assert.Equal(t, test.expectWarning, warned)
+		})
+	}
+}
+
+func TestTDLHooksPairedModuleMutationsApplyAsBefore(t *testing.T) {
+	rw := &openrtb_ext.RequestWrapper{BidRequest: hookTestRequest(true)}
+	var read []string
+	group := hooks.Group[hookstage.ProcessedAuctionRequest]{Timeout: time.Second, Hooks: []hooks.HookWrapper[hookstage.ProcessedAuctionRequest]{
+		{Module: "vendor.paired", Code: "m", Hook: mutatingHook{read: &read, mutate: func(rw *openrtb_ext.RequestWrapper) { rw.User.EIDs = nil }}},
+	}}
+	handler := func(ctx context.Context, mCtx hookstage.ModuleInvocationContext, hook hookstage.ProcessedAuctionRequest, p hookstage.ProcessedAuctionRequestPayload) (hookstage.HookResult[hookstage.ProcessedAuctionRequestPayload], error) {
+		return hook.HandleProcessedAuctionHook(ctx, mCtx, p)
+	}
+	execCtx := executionContext{tdl: hookTestSettings(), moduleContexts: &moduleContexts{ctxs: map[string]*hookstage.ModuleContext{}}}
+	_, payload, _, _ := executeGroup(execCtx, group, hookstage.ProcessedAuctionRequestPayload{Request: rw}, handler, &metricsConfig.NilMetricsEngine{})
+
+	assert.Equal(t, []string{"51degrees.com", "id5-sync.com"}, read)
+	assert.Empty(t, payload.Request.User.EIDs)
 }

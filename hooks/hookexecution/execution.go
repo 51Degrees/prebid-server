@@ -72,10 +72,15 @@ func executeGroup[H any, P any](
 	resp := make(chan hookResponse[P], len(group.Hooks))
 
 	versions := newTDLPayloads(executionCtx.tdl, executionCtx.account, payload)
-	for _, hook := range group.Hooks {
+	modules := make([]string, len(group.Hooks))
+	for i, hook := range group.Hooks {
+		modules[i] = hook.Module
+	}
+	modulePayloads, called := groupPayloads(versions, modules, payload)
+	for i, hook := range group.Hooks {
 		mCtx := executionCtx.getModuleContext(hook.Module)
 		mCtx.HookImplCode = hook.Code
-		modulePayload, ok := forModule(versions, hook.Module, payload)
+		modulePayload, ok := modulePayloads[i], called[i]
 		if !ok {
 			// The module may get none of the payload, so its hook isn't called.
 			continue
@@ -215,6 +220,8 @@ func handleHookResponse[P any](
 	if hr.Err != nil || hr.Result.Reject {
 		handleHookError(hr, &hookOutcome, metricEngine, labels)
 		rejectErr = handleHookReject(ctx, hr, &hookOutcome, metricEngine, labels)
+	} else if merged, handled := handleHookMutationsOnVersion(ctx, payload, hr, &hookOutcome, metricEngine, labels); handled {
+		payload = merged
 	} else {
 		payload = handleHookMutations(payload, hr, &hookOutcome, metricEngine, labels)
 	}
