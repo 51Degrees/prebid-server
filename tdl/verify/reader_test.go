@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -490,7 +491,7 @@ func TestClockTicks(t *testing.T) {
 func TestBodyLimit(t *testing.T) {
 	s := newStubServer(t)
 	publishPair(s)
-	big := make([]byte, maxBodyBytes+1)
+	big := make([]byte, DefaultMaxListBytes+1)
 	for i := range big {
 		big[i] = '#'
 	}
@@ -688,4 +689,78 @@ func TestRacePairedDuringRun(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+func newLimitedTestReader(t *testing.T, s *stubServer, options ...Option) *Reader {
+	clock := &fakeClock{now: time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)}
+	r := newReader(s.client(), func() []string { return []string{testReceiver} }, 24*time.Hour, clock.Now, options...)
+	t.Cleanup(r.Stop)
+	clock.onAdvance = r.tickClock
+	s.mu.Lock()
+	s.clock = clock
+	s.mu.Unlock()
+	return r
+}
+
+func TestListSizeLimit(t *testing.T) {
+	// The publisher's list is padded with a comment so it is the largest
+	// body the pair needs, and the limit decides whether it is read.
+	list := testReceiver + "\n#" + strings.Repeat("x", 200) + "\n"
+	tests := []struct {
+		name         string
+		maxListBytes int
+		expected     bool
+	}{
+		{name: "at-the-limit", maxListBytes: len(list), expected: true},
+		{name: "over-the-limit", maxListBytes: len(list) - 1, expected: false},
+		{name: "default", maxListBytes: 0, expected: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newStubServer(t)
+			publishPair(s)
+			s.set(publisherList, ok(list))
+			r := newLimitedTestReader(t, s, WithLimits(tt.maxListBytes, 0))
+			require.NoError(t, r.Run())
+			assert.Equal(t, tt.expected, r.Paired(testTDL, testReceiver, testPublisher))
+		})
+	}
+}
+
+func TestFetchesPerCycleLimit(t *testing.T) {
+	tests := []struct {
+		name      string
+		maxFetch  int
+		expected  bool
+		overLimit int64
+	}{
+		// A pair takes three fetches: the receiver's index and list, and the
+		// publisher's list.
+		{name: "enough", maxFetch: 3, expected: true},
+		{name: "one-short", maxFetch: 2, expected: false},
+		{name: "default", maxFetch: 0, expected: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newStubServer(t)
+			publishPair(s)
+			r := newLimitedTestReader(t, s, WithLimits(0, tt.maxFetch))
+			require.NoError(t, r.Run())
+			assert.Equal(t, tt.expected, r.Paired(testTDL, testReceiver, testPublisher))
+		})
+	}
+}
+
+func TestFetchesPerCycleLimitCountsOnlyFetches(t *testing.T) {
+	s := newStubServer(t)
+	publishPair(s, "max-age=3600")
+	r := newLimitedTestReader(t, s, WithLimits(0, 3))
+	require.NoError(t, r.Run())
+	require.True(t, r.Paired(testTDL, testReceiver, testPublisher))
+
+	// The copies are within their lifetime, so the next cycle fetches
+	// nothing and stays within a limit of three however often it runs.
+	require.NoError(t, r.Run())
+	require.NoError(t, r.Run())
+	assert.True(t, r.Paired(testTDL, testReceiver, testPublisher))
 }

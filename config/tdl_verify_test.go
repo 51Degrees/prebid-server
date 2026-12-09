@@ -15,6 +15,8 @@ func TestTDLVerifyDefaults(t *testing.T) {
 	cmpBools(t, "tdl_verify.enabled", true, cfg.TDLVerify.Enabled)
 	cmpInts(t, "tdl_verify.refresh_interval_seconds", 3600, cfg.TDLVerify.RefreshIntervalSeconds)
 	cmpInts(t, "tdl_verify.no_headers_lifetime_seconds", 86400, cfg.TDLVerify.NoHeadersLifetimeSeconds)
+	cmpInts(t, "tdl_verify.max_list_bytes", 4194304, cfg.TDLVerify.MaxListBytes)
+	cmpInts(t, "tdl_verify.max_fetches_per_cycle", 10000, cfg.TDLVerify.MaxFetchesPerCycle)
 }
 
 func TestTDLVerifyFromFile(t *testing.T) {
@@ -27,6 +29,8 @@ tdl_verify:
   enabled: false
   refresh_interval_seconds: 600
   no_headers_lifetime_seconds: 7200
+  max_list_bytes: 65536
+  max_fetches_per_cycle: 500
 `))))
 	cfg, err := New(v, bidderInfos, mockNormalizeBidderName)
 	require.NoError(t, err)
@@ -34,6 +38,8 @@ tdl_verify:
 	cmpBools(t, "tdl_verify.enabled", false, cfg.TDLVerify.Enabled)
 	cmpInts(t, "tdl_verify.refresh_interval_seconds", 600, cfg.TDLVerify.RefreshIntervalSeconds)
 	cmpInts(t, "tdl_verify.no_headers_lifetime_seconds", 7200, cfg.TDLVerify.NoHeadersLifetimeSeconds)
+	cmpInts(t, "tdl_verify.max_list_bytes", 65536, cfg.TDLVerify.MaxListBytes)
+	cmpInts(t, "tdl_verify.max_fetches_per_cycle", 500, cfg.TDLVerify.MaxFetchesPerCycle)
 }
 
 func TestTDLVerifyValidate(t *testing.T) {
@@ -44,7 +50,7 @@ func TestTDLVerifyValidate(t *testing.T) {
 	}{
 		{
 			name: "valid",
-			cfg:  TDLVerify{Enabled: true, RefreshIntervalSeconds: 3600, NoHeadersLifetimeSeconds: 86400},
+			cfg:  TDLVerify{Enabled: true, RefreshIntervalSeconds: 3600, NoHeadersLifetimeSeconds: 86400, MaxListBytes: 1, MaxFetchesPerCycle: 1},
 		},
 		{
 			name: "disabled-skips-checks",
@@ -52,17 +58,27 @@ func TestTDLVerifyValidate(t *testing.T) {
 		},
 		{
 			name:         "zero-refresh-interval",
-			cfg:          TDLVerify{Enabled: true, RefreshIntervalSeconds: 0, NoHeadersLifetimeSeconds: 86400},
+			cfg:          TDLVerify{Enabled: true, RefreshIntervalSeconds: 0, NoHeadersLifetimeSeconds: 86400, MaxListBytes: 1, MaxFetchesPerCycle: 1},
 			expectedErrs: []string{"tdl_verify.refresh_interval_seconds must be greater than 0. Got 0"},
 		},
 		{
 			name:         "negative-lifetime",
-			cfg:          TDLVerify{Enabled: true, RefreshIntervalSeconds: 3600, NoHeadersLifetimeSeconds: -1},
+			cfg:          TDLVerify{Enabled: true, RefreshIntervalSeconds: 3600, NoHeadersLifetimeSeconds: -1, MaxListBytes: 1, MaxFetchesPerCycle: 1},
 			expectedErrs: []string{"tdl_verify.no_headers_lifetime_seconds must be greater than 0. Got -1"},
 		},
 		{
+			name:         "zero-list-size-limit",
+			cfg:          TDLVerify{Enabled: true, RefreshIntervalSeconds: 3600, NoHeadersLifetimeSeconds: 86400, MaxListBytes: 0, MaxFetchesPerCycle: 1},
+			expectedErrs: []string{"tdl_verify.max_list_bytes must be greater than 0. Got 0"},
+		},
+		{
+			name:         "negative-fetch-limit",
+			cfg:          TDLVerify{Enabled: true, RefreshIntervalSeconds: 3600, NoHeadersLifetimeSeconds: 86400, MaxListBytes: 1, MaxFetchesPerCycle: -1},
+			expectedErrs: []string{"tdl_verify.max_fetches_per_cycle must be greater than 0. Got -1"},
+		},
+		{
 			name: "both-invalid",
-			cfg:  TDLVerify{Enabled: true, RefreshIntervalSeconds: -5, NoHeadersLifetimeSeconds: 0},
+			cfg:  TDLVerify{Enabled: true, RefreshIntervalSeconds: -5, NoHeadersLifetimeSeconds: 0, MaxListBytes: 1, MaxFetchesPerCycle: 1},
 			expectedErrs: []string{
 				"tdl_verify.refresh_interval_seconds must be greater than 0. Got -5",
 				"tdl_verify.no_headers_lifetime_seconds must be greater than 0. Got 0",

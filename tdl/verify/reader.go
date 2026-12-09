@@ -27,9 +27,20 @@ const (
 	// included. A fetch that runs out of time is a failed fetch.
 	fetchTimeoutSeconds = 10
 
-	// maxBodyBytes limits the size of an index or a list. A larger body is
-	// a failed fetch.
-	maxBodyBytes = 4 << 20
+	// DefaultMaxListBytes limits the size of an index or a list where the
+	// host sets no limit. A larger body is a failed fetch.
+	DefaultMaxListBytes = 4 << 20
+
+	// DefaultMaxFetchesPerCycle limits how many indexes and lists one cycle
+	// fetches where the host sets no limit. A copy still within its
+	// lifetime is used without a fetch and doesn't count. A fetch over the
+	// limit is a failed fetch, so a copy within its lifetime or its
+	// stale-if-error time stands in, and otherwise the address names
+	// nothing, which leaves out labeled data rather than handing it on.
+	DefaultMaxFetchesPerCycle = 10000
+
+	// maxLineBytes limits one line of an index or a list.
+	maxLineBytes = 4 << 20
 
 	// maxTDLsPerIndex limits how many TDLs are read from one index.
 	maxTDLsPerIndex = 100
@@ -51,6 +62,8 @@ type Reader struct {
 	domains           func() []string
 	noHeadersLifetime time.Duration
 	fetchTimeout      time.Duration
+	maxListBytes      int
+	maxFetches        int64
 	now               func() time.Time
 
 	// pairs is replaced whole at the end of each cycle, so Paired reads it
@@ -96,13 +109,31 @@ type heldCopy struct {
 // noHeadersLifetime is how long a copy is kept when its response carries no
 // caching headers. The Reader holds no pairs until Run first completes.
 // Stop ends the Reader's clock ticker.
-func NewReader(client *http.Client, domains func() []string, noHeadersLifetime time.Duration) *Reader {
-	r := newReader(client, domains, noHeadersLifetime, time.Now)
+func NewReader(client *http.Client, domains func() []string, noHeadersLifetime time.Duration, options ...Option) *Reader {
+	r := newReader(client, domains, noHeadersLifetime, time.Now, options...)
 	go r.runClock()
 	return r
 }
 
-func newReader(client *http.Client, domains func() []string, noHeadersLifetime time.Duration, now func() time.Time) *Reader {
+// Option configures a Reader.
+type Option func(*Reader)
+
+// WithLimits sets how large an index or a list the Reader accepts, in
+// bytes, and how many indexes and lists one cycle fetches, as TDL Verify's
+// security section asks of a reader that follows lists from party to party.
+// A value of zero or less keeps the default.
+func WithLimits(maxListBytes, maxFetchesPerCycle int) Option {
+	return func(r *Reader) {
+		if maxListBytes > 0 {
+			r.maxListBytes = maxListBytes
+		}
+		if maxFetchesPerCycle > 0 {
+			r.maxFetches = int64(maxFetchesPerCycle)
+		}
+	}
+}
+
+func newReader(client *http.Client, domains func() []string, noHeadersLifetime time.Duration, now func() time.Time, options ...Option) *Reader {
 	fetchClient := *client
 	fetchClient.Jar = nil
 	fetchClient.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -114,10 +145,15 @@ func newReader(client *http.Client, domains func() []string, noHeadersLifetime t
 		domains:           domains,
 		noHeadersLifetime: noHeadersLifetime,
 		fetchTimeout:      fetchTimeoutSeconds * time.Second,
+		maxListBytes:      DefaultMaxListBytes,
+		maxFetches:        DefaultMaxFetchesPerCycle,
 		now:               now,
 		copies:            make(map[string]*heldCopy),
 		ctx:               ctx,
 		cancel:            cancel,
+	}
+	for _, option := range options {
+		option(r)
 	}
 	r.pairs.Store(&pairSet{})
 	r.tickClock()
@@ -245,8 +281,8 @@ func (r *Reader) Run() error {
 	r.pairs.Store(set)
 	r.dropUnused(cycle.results)
 
-	logger.Infof("TDL Verify: %d receivers, %d fetches, %d failed, %d pairs",
-		len(receivers), cycle.fetches.Load(), cycle.failures.Load(), len(set.pairs))
+	logger.Infof("TDL Verify: %d receivers, %d fetches, %d failed, %d over the fetch limit, %d pairs",
+		len(receivers), cycle.fetches.Load(), cycle.failures.Load(), cycle.overLimit.Load(), len(set.pairs))
 	return nil
 }
 
@@ -302,11 +338,12 @@ type result struct {
 }
 
 type cycle struct {
-	reader   *Reader
-	mu       sync.Mutex
-	results  map[string]result
-	fetches  atomic.Int64
-	failures atomic.Int64
+	reader    *Reader
+	mu        sync.Mutex
+	results   map[string]result
+	fetches   atomic.Int64
+	failures  atomic.Int64
+	overLimit atomic.Int64
 }
 
 // resolveAll resolves each address not already resolved in this cycle,
@@ -348,8 +385,12 @@ func (c *cycle) resolve(address string) result {
 		return held.result(held.expiresAt)
 	}
 
-	c.fetches.Add(1)
-	outcome, body, header := r.fetch(address)
+	outcome, body, header := failed, []byte(nil), http.Header(nil)
+	if c.fetches.Add(1) <= r.maxFetches {
+		outcome, body, header = r.fetch(address)
+	} else {
+		c.overLimit.Add(1)
+	}
 	switch outcome {
 	case found:
 		receivedAt := r.now()
@@ -403,7 +444,8 @@ var errNotHTTPS = errors.New("address is not https")
 
 // fetch gets one address. Only an https address with no user information is
 // fetched. Status 200 is found, 404 and 410 are none, and anything else,
-// including a redirect, a timeout or a body over maxBodyBytes, is failed.
+// including a redirect, a timeout or a body over the list size limit, is
+// failed.
 func (r *Reader) fetch(address string) (fetchOutcome, []byte, http.Header) {
 	if err := checkHTTPS(address); err != nil {
 		return failed, nil, nil
@@ -422,8 +464,8 @@ func (r *Reader) fetch(address string) (fetchOutcome, []byte, http.Header) {
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
-		if err != nil || len(body) > maxBodyBytes {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, int64(r.maxListBytes)+1))
+		if err != nil || len(body) > r.maxListBytes {
 			return failed, nil, nil
 		}
 		return found, body, resp.Header

@@ -161,7 +161,7 @@ func parseLines(body []byte, accept func(string) (string, bool)) []string {
 	var out []string
 	seen := make(map[string]struct{})
 	scanner := bufio.NewScanner(bytes.NewReader(body))
-	scanner.Buffer(make([]byte, 0, 4096), maxBodyBytes)
+	scanner.Buffer(make([]byte, 0, 4096), maxLineBytes)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if hash := strings.IndexByte(line, '#'); hash >= 0 {

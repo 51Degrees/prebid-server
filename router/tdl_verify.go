@@ -16,7 +16,8 @@ import (
 // the background at the configured interval. With it disabled, the reader
 // holds no pairs.
 func startTDLVerify(cfg config.TDLVerify, client *http.Client, receiverDomains func() []string) (*tdlverify.Reader, []func()) {
-	reader := tdlverify.NewReader(client, receiverDomains, time.Duration(cfg.NoHeadersLifetimeSeconds)*time.Second)
+	reader := tdlverify.NewReader(client, receiverDomains, time.Duration(cfg.NoHeadersLifetimeSeconds)*time.Second,
+		tdlverify.WithLimits(cfg.MaxListBytes, cfg.MaxFetchesPerCycle))
 	if !cfg.Enabled {
 		return reader, []func(){reader.Stop}
 	}
