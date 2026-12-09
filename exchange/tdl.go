@@ -1,7 +1,6 @@
 package exchange
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -13,7 +12,6 @@ import (
 	"github.com/prebid/prebid-server/v4/firstpartydata"
 	"github.com/prebid/prebid-server/v4/openrtb_ext"
 	"github.com/prebid/prebid-server/v4/tdl"
-	"github.com/prebid/prebid-server/v4/util/jsonutil"
 )
 
 // Option configures an exchange.
@@ -69,7 +67,7 @@ func (g *tdlGroup) receiver(bidder string, requestAliases map[string]string) *td
 // bidder with the request itself, and nothing is copied. Otherwise bidders
 // are grouped by the version of the request they may get, each version is
 // built once, and each bidder's first party data gets its own version.
-func (rs *requestSplitter) groupByTDL(auctionReq AuctionRequest, requestExt *openrtb_ext.ExtRequest, requestAliases map[string]string) ([]*tdlGroup, []error, error) {
+func (rs *requestSplitter) groupByTDL(auctionReq AuctionRequest, requestExt *openrtb_ext.ExtRequest, requestAliases map[string]string, impsByBidder map[string][]openrtb2.Imp) ([]*tdlGroup, []error, error) {
 	req := auctionReq.BidRequestWrapper
 	domains := make(map[string]string, len(rs.bidderInfo))
 	for name, info := range rs.bidderInfo {
@@ -110,10 +108,11 @@ func (rs *requestSplitter) groupByTDL(auctionReq AuctionRequest, requestExt *ope
 		return []*tdlGroup{all}, nil, nil
 	}
 
-	bidders, err := biddersInImps(req.BidRequest.Imp)
-	if err != nil {
-		return nil, nil, err
+	bidders := make([]string, 0, len(impsByBidder))
+	for bidder := range impsByBidder {
+		bidders = append(bidders, bidder)
 	}
+	sort.Strings(bidders)
 
 	var groups []*tdlGroup
 	var warnings []error
@@ -224,29 +223,9 @@ func isNilPointer(part any) bool {
 	return part == nil
 }
 
-// biddersInImps names, in a stable order, the bidders the imps of a
-// request are for, read from imp.ext.prebid.bidder as splitImps reads them.
-func biddersInImps(imps []openrtb2.Imp) ([]string, error) {
-	seen := make(map[string]struct{})
-	for i, imp := range imps {
-		var impExt struct {
-			Prebid struct {
-				Bidder map[string]json.RawMessage `json:"bidder"`
-			} `json:"prebid"`
-		}
-		if err := jsonutil.Unmarshal(imp.Ext, &impExt); err != nil {
-			return nil, fmt.Errorf("invalid json for imp[%d]: %v", i, err)
-		}
-		for bidder := range impExt.Prebid.Bidder {
-			seen[bidder] = struct{}{}
-		}
-	}
-	bidders := make([]string, 0, len(seen))
-	for bidder := range seen {
-		bidders = append(bidders, bidder)
-	}
-	sort.Strings(bidders)
-	return bidders, nil
+// sameImps reports whether two imp slices are the same slice.
+func sameImps(a, b []openrtb2.Imp) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
 }
 
 // legacyRequestExt reads the request ext of a group's version of the

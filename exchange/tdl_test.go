@@ -174,7 +174,9 @@ func TestTDLOpenRTB25Bidder(t *testing.T) {
 func tdlTestGroups(t *testing.T, pairs tdlStubPairs, req *openrtb2.BidRequest) map[*openrtb2.BidRequest][]string {
 	t.Helper()
 	auctionReq := AuctionRequest{BidRequestWrapper: &openrtb_ext.RequestWrapper{BidRequest: req}}
-	groups, _, err := tdlTestSplitter(pairs).groupByTDL(auctionReq, nil, nil)
+	imps, err := splitImps(req.Imp, nil, nil, false, nil)
+	require.NoError(t, err)
+	groups, _, err := tdlTestSplitter(pairs).groupByTDL(auctionReq, nil, nil, imps)
 	require.NoError(t, err)
 	versions := make(map[*openrtb2.BidRequest][]string)
 	for _, g := range groups {

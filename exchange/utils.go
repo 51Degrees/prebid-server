@@ -76,7 +76,13 @@ func (rs *requestSplitter) cleanOpenRTBRequests(ctx context.Context,
 	bidderImpWithBidResp := stored_responses.InitStoredBidResponses(req.BidRequest, auctionReq.StoredBidResponses)
 	hasStoredAuctionResponses := len(auctionReq.StoredAuctionResponses) > 0
 
-	groups, tdlWarnings, err := rs.groupByTDL(auctionReq, requestExt, requestAliases)
+	allImpsByBidder, err := splitImps(req.BidRequest.Imp, rs.requestValidator, requestAliases, hasStoredAuctionResponses, auctionReq.StoredBidResponses)
+	if err != nil {
+		errs = []error{err}
+		return
+	}
+
+	groups, tdlWarnings, err := rs.groupByTDL(auctionReq, requestExt, requestAliases, allImpsByBidder)
 	if err != nil {
 		errs = []error{err}
 		return
@@ -137,10 +143,21 @@ func (rs *requestSplitter) cleanOpenRTBRequests(ctx context.Context,
 		// already applied to.
 		req := group.req
 
-		impsByBidder, err := splitImpsFor(req.BidRequest.Imp, rs.requestValidator, requestAliases, hasStoredAuctionResponses, auctionReq.StoredBidResponses, group.bidders)
-		if err != nil {
-			errs = []error{err}
-			return
+		// A group whose version shares the request's imps is split from the
+		// request's own split, which is made once.
+		impsByBidder := allImpsByBidder
+		if group.bidders != nil {
+			if sameImps(req.BidRequest.Imp, auctionReq.BidRequestWrapper.BidRequest.Imp) {
+				impsByBidder = make(map[string][]openrtb2.Imp, len(group.bidders))
+				for bidder := range group.bidders {
+					if imps, ok := allImpsByBidder[bidder]; ok {
+						impsByBidder[bidder] = imps
+					}
+				}
+			} else if impsByBidder, err = splitImpsFor(req.BidRequest.Imp, rs.requestValidator, requestAliases, hasStoredAuctionResponses, auctionReq.StoredBidResponses, group.bidders); err != nil {
+				errs = []error{err}
+				return
+			}
 		}
 
 		explicitBuyerUIDs, err := extractAndCleanBuyerUIDs(req)
