@@ -418,3 +418,25 @@ func TestTDLAccountWithholding(t *testing.T) {
 		})
 	}
 }
+
+// The request body holds no label, and a label added after it was parsed,
+// as a processed auction hook's mutation can add one, is still seen at the
+// hand-off. A byte search of the body before parsing would miss it, so the
+// rule scans the request it hands out.
+func TestTDLLabelAddedAfterParsingIsSeen(t *testing.T) {
+	body, err := jsonutil.Marshal(tdlTestRequest(false))
+	require.NoError(t, err)
+	require.NotContains(t, string(body), `"tdl"`)
+
+	var req openrtb2.BidRequest
+	require.NoError(t, jsonutil.UnmarshalValid(body, &req))
+	req.User.EIDs = append(req.User.EIDs, openrtb2.EID{
+		Source: "added.example", UIDs: []openrtb2.UID{{ID: "z"}},
+		Ext: json.RawMessage(`{"tdl":["` + tdlTestTDL + `"]}`),
+	})
+
+	byBidder, _, errs := tdlTestSplit(t, tdlStubPairs{tdlTestDomain("appnexus"): true}, &req)
+	require.Empty(t, errortypes.FatalOnly(errs))
+	assert.Contains(t, eidSources(byBidder["appnexus"]), "added.example")
+	assert.NotContains(t, eidSources(byBidder["rubicon"]), "added.example")
+}
