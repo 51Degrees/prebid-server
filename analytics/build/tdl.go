@@ -41,7 +41,7 @@ type analyticsGroup struct {
 // labeled there is one group, every module with the request itself.
 // Modules whose request is itself labeled for a TDL they aren't paired for
 // get an empty request.
-func (t *tdlAnalytics) groups(rw *openrtb_ext.RequestWrapper) []analyticsGroup {
+func (t *tdlAnalytics) groups(rw *openrtb_ext.RequestWrapper, account *config.Account) []analyticsGroup {
 	all := []analyticsGroup{{request: rw, modules: t.modules}}
 	if rw == nil || rw.BidRequest == nil {
 		return all
@@ -51,6 +51,9 @@ func (t *tdlAnalytics) groups(rw *openrtb_ext.RequestWrapper) []analyticsGroup {
 		return t.withheldGroup()
 	}
 	handOff := tdl.NewHandOff(t.pairs, tdl.PublisherDomain(rw.BidRequest))
+	if account != nil {
+		account.Privacy.TDL.Withhold(handOff.Withhold)
+	}
 	labeled, err := handOff.Scan(rw.BidRequest)
 	if err != nil {
 		// Data the rule can't judge goes to no module.
@@ -105,7 +108,7 @@ func emptyRequest() *openrtb_ext.RequestWrapper {
 
 func (t *tdlAnalytics) LogAuctionObject(ao *analytics.AuctionObject, ac privacy.ActivityControl) {
 	original := ao.RequestWrapper
-	for _, g := range t.groups(original) {
+	for _, g := range t.groups(original, ao.Account) {
 		ao.RequestWrapper = g.request
 		g.modules.LogAuctionObject(ao, ac)
 	}
@@ -114,7 +117,8 @@ func (t *tdlAnalytics) LogAuctionObject(ao *analytics.AuctionObject, ac privacy.
 
 func (t *tdlAnalytics) LogVideoObject(vo *analytics.VideoObject, ac privacy.ActivityControl) {
 	original := vo.RequestWrapper
-	for _, g := range t.groups(original) {
+	// The video event carries no account, so no withholding applies.
+	for _, g := range t.groups(original, nil) {
 		vo.RequestWrapper = g.request
 		g.modules.LogVideoObject(vo, ac)
 	}
@@ -123,7 +127,8 @@ func (t *tdlAnalytics) LogVideoObject(vo *analytics.VideoObject, ac privacy.Acti
 
 func (t *tdlAnalytics) LogAmpObject(ao *analytics.AmpObject, ac privacy.ActivityControl) {
 	original := ao.RequestWrapper
-	for _, g := range t.groups(original) {
+	// The AMP event carries no account, so no withholding applies.
+	for _, g := range t.groups(original, nil) {
 		ao.RequestWrapper = g.request
 		g.modules.LogAmpObject(ao, ac)
 	}

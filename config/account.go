@@ -355,6 +355,24 @@ type AccountPrivacy struct {
 	IPv6Config      IPv6             `mapstructure:"ipv6" json:"ipv6"`
 	IPv4Config      IPv4             `mapstructure:"ipv4" json:"ipv4"`
 	PrivacySandbox  PrivacySandbox   `mapstructure:"privacysandbox" json:"privacysandbox"`
+	TDL             AccountTDL       `mapstructure:"tdl" json:"tdl"`
+}
+
+// AccountTDL is the publisher's control over data labeled with Terms
+// Document Locators (TDLs). It can only narrow what the TDL Verify pairs
+// allow, never widen it.
+type AccountTDL struct {
+	// Deny withholds data labeled with a TDL from receivers that the pairs
+	// allow. An entry with no receivers withholds the TDL from every
+	// receiver.
+	Deny []AccountTDLDeny `mapstructure:"deny" json:"deny"`
+}
+
+// AccountTDLDeny withholds the elements that carry a TDL from the receivers
+// named by their primary organization domains.
+type AccountTDLDeny struct {
+	TDL       string   `mapstructure:"tdl" json:"tdl"`
+	Receivers []string `mapstructure:"receivers" json:"receivers"`
 }
 
 type PrivacySandbox struct {
@@ -396,4 +414,14 @@ func (ip *IPv4) Validate(errs []error) []error {
 		errs = append(errs, err)
 	}
 	return errs
+}
+
+// Withhold passes each of the account's withholdings to withhold, which a
+// TDL hand-off provides.
+func (a AccountTDL) Withhold(withhold func(tdl string, receivers []string)) {
+	for _, d := range a.Deny {
+		if d.TDL != "" {
+			withhold(d.TDL, d.Receivers)
+		}
+	}
 }

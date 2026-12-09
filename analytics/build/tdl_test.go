@@ -6,6 +6,7 @@ import (
 
 	"github.com/prebid/openrtb/v20/openrtb2"
 	"github.com/prebid/prebid-server/v4/analytics"
+	"github.com/prebid/prebid-server/v4/config"
 	"github.com/prebid/prebid-server/v4/openrtb_ext"
 	"github.com/prebid/prebid-server/v4/privacy"
 	"github.com/stretchr/testify/assert"
@@ -109,4 +110,17 @@ func TestTDLAnalyticsLabeledRequestIsWithheld(t *testing.T) {
 	assert.Same(t, rw, recorders["paired"].auction)
 	require.NotNil(t, recorders["unpaired1"].auction)
 	assert.Equal(t, &openrtb2.BidRequest{}, recorders["unpaired1"].auction.BidRequest)
+}
+
+func TestTDLAnalyticsAccountWithholding(t *testing.T) {
+	runner, recorders := newTestTDLAnalytics(analyticsStubPairs{"paired.example": true})
+	rw := analyticsTestRequest(true)
+	account := &config.Account{Privacy: config.AccountPrivacy{TDL: config.AccountTDL{
+		Deny: []config.AccountTDLDeny{{TDL: analyticsTestTDL, Receivers: []string{"paired.example"}}},
+	}}}
+
+	runner.LogAuctionObject(&analytics.AuctionObject{RequestWrapper: rw, Account: account}, privacy.ActivityControl{})
+
+	assert.Equal(t, 1, eidCount(recorders["paired"].auction))
+	assert.Same(t, recorders["paired"].auction, recorders["unpaired1"].auction)
 }

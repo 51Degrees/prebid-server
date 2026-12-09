@@ -78,6 +78,7 @@ func (rs *requestSplitter) groupByTDL(auctionReq AuctionRequest, requestExt *ope
 		}
 	}
 	handOff := tdl.NewHandOff(rs.tdlPairs, tdl.PublisherDomain(req.BidRequest))
+	auctionReq.Account.Privacy.TDL.Withhold(handOff.Withhold)
 	all := &tdlGroup{
 		handOff:    handOff,
 		bidderInfo: domains,

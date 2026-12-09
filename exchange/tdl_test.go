@@ -358,3 +358,61 @@ func TestTDLElementAddedMidHandOffDoesNotLeak(t *testing.T) {
 	assert.NotContains(t, string(sent["/rubicon"]), `"id":"labeled"`, "the unpaired bidder doesn't")
 	assert.NotContains(t, string(sent["/rubicon"]), tdlTestTDL)
 }
+
+func TestTDLAccountWithholding(t *testing.T) {
+	testCases := []struct {
+		name           string
+		deny           []config.AccountTDLDeny
+		expectAppnexus []string
+		expectRubicon  []string
+	}{
+		{
+			name:           "none",
+			expectAppnexus: []string{"51degrees.com", "id5-sync.com"},
+			expectRubicon:  []string{"id5-sync.com"},
+		},
+		{
+			name:           "withheld-from-the-paired-bidder",
+			deny:           []config.AccountTDLDeny{{TDL: tdlTestTDL, Receivers: []string{tdlTestDomain("appnexus")}}},
+			expectAppnexus: []string{"id5-sync.com"},
+			expectRubicon:  []string{"id5-sync.com"},
+		},
+		{
+			name:           "withheld-from-every-receiver",
+			deny:           []config.AccountTDLDeny{{TDL: tdlTestTDL}},
+			expectAppnexus: []string{"id5-sync.com"},
+			expectRubicon:  []string{"id5-sync.com"},
+		},
+		{
+			name:           "withholding-names-an-unpaired-bidder",
+			deny:           []config.AccountTDLDeny{{TDL: tdlTestTDL, Receivers: []string{tdlTestDomain("rubicon")}}},
+			expectAppnexus: []string{"51degrees.com", "id5-sync.com"},
+			expectRubicon:  []string{"id5-sync.com"},
+		},
+		{
+			name:           "another-tdl",
+			deny:           []config.AccountTDLDeny{{TDL: "https://ex.io/other.txt"}},
+			expectAppnexus: []string{"51degrees.com", "id5-sync.com"},
+			expectRubicon:  []string{"id5-sync.com"},
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			auctionReq := AuctionRequest{
+				BidRequestWrapper: &openrtb_ext.RequestWrapper{BidRequest: tdlTestRequest(true)},
+				UserSyncs:         &emptyUsersync{},
+				TCF2Config:        gdpr.NewTCF2Config(config.TCF2{}, config.AccountGDPR{}),
+				Account:           config.Account{Privacy: config.AccountPrivacy{TDL: config.AccountTDL{Deny: test.deny}}},
+			}
+			bidderRequests, _, errs := tdlTestSplitter(tdlStubPairs{tdlTestDomain("appnexus"): true}).cleanOpenRTBRequests(context.Background(), auctionReq, nil, map[string]float64{})
+			require.Empty(t, errortypes.FatalOnly(errs))
+			byBidder := make(map[string]*openrtb2.BidRequest)
+			for _, br := range bidderRequests {
+				byBidder[string(br.BidderName)] = br.BidRequest
+			}
+			assert.Equal(t, test.expectAppnexus, eidSources(byBidder["appnexus"]))
+			assert.Equal(t, test.expectRubicon, eidSources(byBidder["rubicon"]))
+		})
+	}
+}

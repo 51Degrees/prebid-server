@@ -3,6 +3,7 @@ package hookexecution
 import (
 	"sync/atomic"
 
+	"github.com/prebid/prebid-server/v4/config"
 	"github.com/prebid/prebid-server/v4/hooks/hookstage"
 	"github.com/prebid/prebid-server/v4/openrtb_ext"
 	"github.com/prebid/prebid-server/v4/tdl"
@@ -40,6 +41,7 @@ func loadTDLSettings() *tdlSettings {
 // bidder requests. The other stages hold responses only.
 type tdlPayloads struct {
 	settings *tdlSettings
+	account  *config.Account
 	handOff  *tdl.HandOff
 	// request or body is the payload's request data where it is labeled.
 	request *openrtb_ext.RequestWrapper
@@ -49,11 +51,11 @@ type tdlPayloads struct {
 	versions map[any]*openrtb_ext.RequestWrapper
 }
 
-func newTDLPayloads[P any](settings *tdlSettings, payload P) *tdlPayloads {
+func newTDLPayloads[P any](settings *tdlSettings, account *config.Account, payload P) *tdlPayloads {
 	if settings == nil {
 		settings = &tdlSettings{}
 	}
-	t := &tdlPayloads{settings: settings}
+	t := &tdlPayloads{settings: settings, account: account}
 	switch p := any(&payload).(type) {
 	case hookstage.RequestUpdater:
 		rw := p.GetBidderRequestPayload()
@@ -63,7 +65,7 @@ func newTDLPayloads[P any](settings *tdlSettings, payload P) *tdlPayloads {
 		if err := rw.RebuildRequest(); err != nil {
 			return t.unjudged()
 		}
-		t.handOff = tdl.NewHandOff(settings.pairs, tdl.PublisherDomain(rw.BidRequest))
+		t.handOff = t.newHandOff(tdl.PublisherDomain(rw.BidRequest))
 		labeled, err := t.handOff.Scan(rw.BidRequest)
 		if err != nil {
 			return t.unjudged()
@@ -80,7 +82,7 @@ func newTDLPayloads[P any](settings *tdlSettings, payload P) *tdlPayloads {
 }
 
 func (t *tdlPayloads) scanBody(body []byte) {
-	t.handOff = tdl.NewHandOff(t.settings.pairs, tdl.PublisherDomainJSON(body))
+	t.handOff = t.newHandOff(tdl.PublisherDomainJSON(body))
 	labeled, err := t.handOff.ScanJSON(body)
 	if err != nil {
 		// A body that may hold a label and isn't valid JSON can't be
@@ -92,6 +94,14 @@ func (t *tdlPayloads) scanBody(body []byte) {
 	if labeled {
 		t.body = body
 	}
+}
+
+func (t *tdlPayloads) newHandOff(publisher string) *tdl.HandOff {
+	h := tdl.NewHandOff(t.settings.pairs, publisher)
+	if t.account != nil {
+		t.account.Privacy.TDL.Withhold(h.Withhold)
+	}
+	return h
 }
 
 func (t *tdlPayloads) unjudged() *tdlPayloads {

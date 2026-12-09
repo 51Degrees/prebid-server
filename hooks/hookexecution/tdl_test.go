@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/prebid/openrtb/v20/openrtb2"
+	"github.com/prebid/prebid-server/v4/config"
 	"github.com/prebid/prebid-server/v4/hooks"
 	"github.com/prebid/prebid-server/v4/hooks/hookstage"
 	metricsConfig "github.com/prebid/prebid-server/v4/metrics/config"
@@ -69,6 +70,11 @@ func (h recordingHook) HandleProcessedAuctionHook(_ context.Context, _ hookstage
 
 func runProcessedAuctionGroup(t *testing.T, settings *tdlSettings, rw *openrtb_ext.RequestWrapper, modules ...string) map[string]*openrtb_ext.RequestWrapper {
 	t.Helper()
+	return runProcessedAuctionGroupForAccount(t, settings, nil, rw, modules...)
+}
+
+func runProcessedAuctionGroupForAccount(t *testing.T, settings *tdlSettings, account *config.Account, rw *openrtb_ext.RequestWrapper, modules ...string) map[string]*openrtb_ext.RequestWrapper {
+	t.Helper()
 	seen := make(map[string]*openrtb_ext.RequestWrapper)
 	mu := &sync.Mutex{}
 	group := hooks.Group[hookstage.ProcessedAuctionRequest]{Timeout: time.Second}
@@ -80,7 +86,7 @@ func runProcessedAuctionGroup(t *testing.T, settings *tdlSettings, rw *openrtb_e
 	handler := func(ctx context.Context, mCtx hookstage.ModuleInvocationContext, hook hookstage.ProcessedAuctionRequest, p hookstage.ProcessedAuctionRequestPayload) (hookstage.HookResult[hookstage.ProcessedAuctionRequestPayload], error) {
 		return hook.HandleProcessedAuctionHook(ctx, mCtx, p)
 	}
-	execCtx := executionContext{tdl: settings, moduleContexts: &moduleContexts{ctxs: map[string]*hookstage.ModuleContext{}}}
+	execCtx := executionContext{tdl: settings, account: account, moduleContexts: &moduleContexts{ctxs: map[string]*hookstage.ModuleContext{}}}
 	_, _, _, reject := executeGroup(execCtx, group, hookstage.ProcessedAuctionRequestPayload{Request: rw}, handler, &metricsConfig.NilMetricsEngine{})
 	require.Nil(t, reject)
 	return seen
@@ -122,7 +128,7 @@ func TestTDLHooksRawBodies(t *testing.T) {
 		`"user":{"eids":[{"source":"51degrees.com","tdl":["` + hookTestTDL + `"]},{"source":"id5-sync.com"}]}}`)
 	settings := hookTestSettings()
 
-	raw := newTDLPayloads(settings, hookstage.RawAuctionRequestPayload(body))
+	raw := newTDLPayloads(settings, nil, hookstage.RawAuctionRequestPayload(body))
 	paired, ok := forModule(raw, "vendor.paired", hookstage.RawAuctionRequestPayload(body))
 	require.True(t, ok)
 	assert.Equal(t, body, []byte(paired))
@@ -133,7 +139,7 @@ func TestTDLHooksRawBodies(t *testing.T) {
 	assert.Same(t, &unpaired[0], &other[0], "unpaired modules share one version")
 
 	entry := hookstage.EntrypointPayload{Body: body}
-	versions := newTDLPayloads(settings, entry)
+	versions := newTDLPayloads(settings, nil, entry)
 	got, ok := forModule(versions, "vendor.unpaired1", entry)
 	require.True(t, ok)
 	assert.NotContains(t, string(got.Body), "51degrees.com")
@@ -142,8 +148,19 @@ func TestTDLHooksRawBodies(t *testing.T) {
 
 func TestTDLHooksResponseStagesUnchanged(t *testing.T) {
 	payload := hookstage.AuctionResponsePayload{BidResponse: &openrtb2.BidResponse{ID: "r"}}
-	versions := newTDLPayloads(hookTestSettings(), payload)
+	versions := newTDLPayloads(hookTestSettings(), nil, payload)
 	got, ok := forModule(versions, "vendor.unpaired1", payload)
 	assert.True(t, ok)
 	assert.Same(t, payload.BidResponse, got.BidResponse)
+}
+
+func TestTDLHooksAccountWithholding(t *testing.T) {
+	rw := &openrtb_ext.RequestWrapper{BidRequest: hookTestRequest(true)}
+	account := &config.Account{Privacy: config.AccountPrivacy{TDL: config.AccountTDL{
+		Deny: []config.AccountTDLDeny{{TDL: hookTestTDL}},
+	}}}
+	seen := runProcessedAuctionGroupForAccount(t, hookTestSettings(), account, rw, "paired", "unpaired1")
+
+	assert.Len(t, seen["paired"].User.EIDs, 1)
+	assert.Same(t, seen["paired"], seen["unpaired1"])
 }

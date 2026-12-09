@@ -38,6 +38,7 @@ type HandOff struct {
 	scannedJSON   map[identity]*jsonNode
 	jsonVersions  map[versionKey][]byte
 	paired        map[pairKey]bool
+	withheld      map[string]map[string]bool
 	all           bitset
 	copies        int
 }
@@ -130,11 +131,41 @@ func (r *Receiver) allowedSets() bitset {
 	return r.allowed
 }
 
+// Withhold has the publisher withhold elements that carry the TDL from the
+// receivers named by their domains, or from every receiver where none is
+// named. It only narrows what the pairs allow. Call it before any version is
+// made.
+func (h *HandOff) Withhold(tdl string, receivers []string) {
+	if h.withheld == nil {
+		h.withheld = make(map[string]map[string]bool)
+	}
+	key := canonicalTDL(tdl)
+	set, ok := h.withheld[key]
+	if !ok {
+		set = make(map[string]bool)
+		h.withheld[key] = set
+	}
+	if len(receivers) == 0 {
+		set[""] = true
+	}
+	for _, r := range receivers {
+		set[normalizeDomain(r)] = true
+	}
+}
+
+func (h *HandOff) isWithheld(tdl, receiver string) bool {
+	set, ok := h.withheld[canonicalTDL(tdl)]
+	return ok && (set[""] || set[receiver])
+}
+
 func (h *HandOff) pairedForAll(tdls []string, receiver string) bool {
 	if h.pairs == nil || h.publisher == "" || receiver == "" || len(tdls) == 0 {
 		return false
 	}
 	for _, tdl := range tdls {
+		if h.isWithheld(tdl, receiver) {
+			return false
+		}
 		key := pairKey{tdl: tdl, receiver: receiver}
 		ok, known := h.paired[key]
 		if !known {
@@ -182,6 +213,19 @@ func Version[T any](r *Receiver, data *T) (*T, error) {
 	return out.Interface().(*T), nil
 }
 
+// canonicalTDL writes the scheme and host of a TDL in lower case, as TDL
+// Verify has readers write the host, so a withholding matches the label
+// however the host is written.
+func canonicalTDL(tdl string) string {
+	tdl = strings.TrimSpace(tdl)
+	rest, ok := strings.CutPrefix(strings.ToLower(tdl[:min(len(tdl), len("https://"))])+tdl[min(len(tdl), len("https://")):], "https://")
+	if !ok {
+		return tdl
+	}
+	host, path, _ := strings.Cut(rest, "/")
+	return "https://" + strings.ToLower(host) + "/" + path
+}
+
 func normalizeDomain(domain string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 }
@@ -200,6 +244,7 @@ func (r *Receiver) Body(body []byte) ([]byte, error) {
 		return body, nil
 	}
 	h := NewHandOff(r.h.pairs, r.h.publisher)
+	h.withheld = r.h.withheld
 	n, err := h.scanJSON(body, false)
 	if err != nil {
 		return nil, err

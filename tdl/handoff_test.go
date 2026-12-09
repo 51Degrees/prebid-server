@@ -316,3 +316,43 @@ func TestPublisherDomain(t *testing.T) {
 		})
 	}
 }
+
+func TestWithholdOnlyNarrows(t *testing.T) {
+	testCases := []struct {
+		name          string
+		pairs         stubPairs
+		tdl           string
+		receivers     []string
+		expectLabeled bool
+	}{
+		{name: "paired-not-withheld", pairs: stubPairs{tdlA: {pairedSSP}}, tdl: tdlB, expectLabeled: true},
+		{name: "paired-withheld-from-receiver", pairs: stubPairs{tdlA: {pairedSSP}}, tdl: tdlA, receivers: []string{pairedSSP}},
+		{name: "paired-withheld-from-every-receiver", pairs: stubPairs{tdlA: {pairedSSP}}, tdl: tdlA},
+		{name: "paired-withheld-from-another-receiver", pairs: stubPairs{tdlA: {pairedSSP}}, tdl: tdlA, receivers: []string{otherSSP}, expectLabeled: true},
+		{name: "host-written-in-upper-case", pairs: stubPairs{tdlA: {pairedSSP}}, tdl: "HTTPS://EX.IO/a.txt", receivers: []string{"SSP.Example"}},
+		{name: "unpaired-stays-unpaired", pairs: stubPairs{}, tdl: tdlA, receivers: []string{otherSSP}},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			req := labeledRequest()
+			h := NewHandOff(test.pairs, PublisherDomain(req))
+			h.Withhold(test.tdl, test.receivers)
+			_, err := h.Scan(req)
+			require.NoError(t, err)
+
+			got, err := Version(h.Receiver(pairedSSP), req)
+			require.NoError(t, err)
+			assert.Equal(t, test.expectLabeled, len(got.User.EIDs) == 2)
+
+			body := []byte(`{"user":{"eids":[{"source":"a","ext":{"tdl":["` + tdlA + `"]}}]}}`)
+			out, err := h.Receiver(pairedSSP).Body(body)
+			require.NoError(t, err)
+			assert.Equal(t, test.expectLabeled, string(out) == string(body), "the last check withholds the same")
+
+			unpaired, err := Version(h.Receiver(otherSSP), req)
+			require.NoError(t, err)
+			assert.Len(t, unpaired.User.EIDs, 1, "withholding never widens")
+		})
+	}
+}

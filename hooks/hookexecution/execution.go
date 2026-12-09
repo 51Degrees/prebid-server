@@ -71,7 +71,7 @@ func executeGroup[H any, P any](
 	rejected := make(chan struct{})
 	resp := make(chan hookResponse[P], len(group.Hooks))
 
-	versions := newTDLPayloads(executionCtx.tdl, payload)
+	versions := newTDLPayloads(executionCtx.tdl, executionCtx.account, payload)
 	for _, hook := range group.Hooks {
 		mCtx := executionCtx.getModuleContext(hook.Module)
 		mCtx.HookImplCode = hook.Code
