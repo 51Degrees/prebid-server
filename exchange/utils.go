@@ -25,6 +25,7 @@ import (
 	"github.com/prebid/prebid-server/v4/privacy/lmt"
 	"github.com/prebid/prebid-server/v4/schain"
 	"github.com/prebid/prebid-server/v4/stored_responses"
+	"github.com/prebid/prebid-server/v4/tdl"
 	"github.com/prebid/prebid-server/v4/util/jsonutil"
 	"github.com/prebid/prebid-server/v4/util/ptrutil"
 )
@@ -49,6 +50,7 @@ type requestSplitter struct {
 	hostSChainNode    *openrtb2.SupplyChainNode
 	bidderInfo        config.BidderInfos
 	requestValidator  ortb.RequestValidator
+	tdlPairs          tdl.Pairs
 }
 
 // cleanOpenRTBRequests splits the input request into requests which are sanitized for each bidder. Intended behavior is:
@@ -74,31 +76,7 @@ func (rs *requestSplitter) cleanOpenRTBRequests(ctx context.Context,
 	bidderImpWithBidResp := stored_responses.InitStoredBidResponses(req.BidRequest, auctionReq.StoredBidResponses)
 	hasStoredAuctionResponses := len(auctionReq.StoredAuctionResponses) > 0
 
-	impsByBidder, err := splitImps(req.BidRequest.Imp, rs.requestValidator, requestAliases, hasStoredAuctionResponses, auctionReq.StoredBidResponses)
-	if err != nil {
-		errs = []error{err}
-		return
-	}
-
-	explicitBuyerUIDs, err := extractAndCleanBuyerUIDs(req)
-	if err != nil {
-		errs = []error{err}
-		return
-	}
-
-	lowerCaseExplicitBuyerUIDs := make(map[string]string)
-	for bidder, uid := range explicitBuyerUIDs {
-		lowerKey := strings.ToLower(bidder)
-		lowerCaseExplicitBuyerUIDs[lowerKey] = uid
-	}
-
-	bidderParamsInReqExt, err := ExtractReqExtBidderParamsMap(req.BidRequest)
-	if err != nil {
-		errs = []error{err}
-		return
-	}
-
-	sChainWriter, err := schain.NewSChainWriter(requestExt, rs.hostSChainNode)
+	groups, tdlWarnings, err := rs.groupByTDL(auctionReq, requestExt, requestAliases)
 	if err != nil {
 		errs = []error{err}
 		return
@@ -150,10 +128,79 @@ func (rs *requestSplitter) cleanOpenRTBRequests(ctx context.Context,
 		gdprPerms = rs.gdprPermsBuilder(auctionReq.TCF2Config, gdprRequestInfo)
 	}
 
-	bidderRequests = make([]BidderRequest, 0, len(impsByBidder))
+	errs = append(errs, tdlWarnings...)
 
+	for _, group := range groups {
+		// Each group of bidders that may get the same labeled elements is
+		// split from the group's own version of the request, built once, so
+		// every part of a bidder's request comes from data the rule has
+		// already applied to.
+		req := group.req
+
+		impsByBidder, err := splitImpsFor(req.BidRequest.Imp, rs.requestValidator, requestAliases, hasStoredAuctionResponses, auctionReq.StoredBidResponses, group.bidders)
+		if err != nil {
+			errs = []error{err}
+			return
+		}
+
+		explicitBuyerUIDs, err := extractAndCleanBuyerUIDs(req)
+		if err != nil {
+			errs = []error{err}
+			return
+		}
+
+		lowerCaseExplicitBuyerUIDs := make(map[string]string)
+		for bidder, uid := range explicitBuyerUIDs {
+			lowerKey := strings.ToLower(bidder)
+			lowerCaseExplicitBuyerUIDs[lowerKey] = uid
+		}
+
+		bidderParamsInReqExt, err := ExtractReqExtBidderParamsMap(req.BidRequest)
+		if err != nil {
+			errs = []error{err}
+			return
+		}
+
+		sChainWriter, err := schain.NewSChainWriter(group.requestExt, rs.hostSChainNode)
+		if err != nil {
+			errs = []error{err}
+			return
+		}
+
+		if bidderRequests == nil {
+			bidderRequests = make([]BidderRequest, 0, len(impsByBidder))
+		}
+		bidderRequests, errs = rs.splitGroup(ctx, auctionReq, group, impsByBidder, bidderImpWithBidResp,
+			requestAliases, lowerCaseExplicitBuyerUIDs, bidderParamsInReqExt, sChainWriter, gpp, gdprPerms,
+			ccpaEnforcer, lmt, coppa, bidAdjustmentFactors, bidderRequests, errs)
+	}
+
+	return
+}
+
+// splitGroup builds the request of each bidder in a group from the group's
+// version of the request, and appends them to bidderRequests.
+func (rs *requestSplitter) splitGroup(ctx context.Context,
+	auctionReq AuctionRequest,
+	group *tdlGroup,
+	impsByBidder map[string][]openrtb2.Imp,
+	bidderImpWithBidResp stored_responses.BidderImpsWithBidResponses,
+	requestAliases map[string]string,
+	lowerCaseExplicitBuyerUIDs map[string]string,
+	bidderParamsInReqExt map[string]json.RawMessage,
+	sChainWriter *schain.SChainWriter,
+	gpp gpplib.GppContainer,
+	gdprPerms gdpr.Permissions,
+	ccpaEnforcer privacy.PolicyEnforcer,
+	lmt bool,
+	coppa bool,
+	bidAdjustmentFactors map[string]float64,
+	bidderRequests []BidderRequest,
+	errs []error,
+) ([]BidderRequest, []error) {
+	req := group.req
 	for bidder, imps := range impsByBidder {
-		fpdUserEIDsPresent := fpdUserEIDExists(req, auctionReq.FirstPartyData, bidder)
+		fpdUserEIDsPresent := fpdUserEIDExists(req, group.fpd, bidder)
 		reqWrapperCopy := req.CloneAndClearImpWrappers()
 		bidRequestCopy := *req.BidRequest
 		reqWrapperCopy.BidRequest = &bidRequestCopy
@@ -172,7 +219,7 @@ func (rs *requestSplitter) cleanOpenRTBRequests(ctx context.Context,
 		}
 
 		// generate bidder-specific request ext
-		err = buildRequestExtForBidder(bidder, reqWrapperCopy, bidderParamsInReqExt, auctionReq.Account.AlternateBidderCodes)
+		err := buildRequestExtForBidder(bidder, reqWrapperCopy, bidderParamsInReqExt, auctionReq.Account.AlternateBidderCodes)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -199,7 +246,7 @@ func (rs *requestSplitter) cleanOpenRTBRequests(ctx context.Context,
 		}
 
 		// fpd
-		applyFPD(auctionReq.FirstPartyData, coreBidder, openrtb_ext.BidderName(bidder), isRequestAlias, reqWrapperCopy, fpdUserEIDsPresent)
+		applyFPD(group.fpd, coreBidder, openrtb_ext.BidderName(bidder), isRequestAlias, reqWrapperCopy, fpdUserEIDsPresent)
 
 		// privacy scrubbing
 		if err := rs.applyPrivacy(reqWrapperCopy, coreBidder, bidder, auctionReq, auctionPermissions, ccpaEnforcer, lmt, coppa); err != nil {
@@ -259,11 +306,12 @@ func (rs *requestSplitter) cleanOpenRTBRequests(ctx context.Context,
 			BidderStoredResponses: bidderImpWithBidResp[openrtb_ext.BidderName(bidder)],
 			ImpReplaceImpId:       auctionReq.BidderImpReplaceImpID[bidder],
 			BidderLabels:          bidderLabels,
+			tdlReceiver:           group.receiver(bidder, requestAliases),
 		}
 		bidderRequests = append(bidderRequests, bidderRequest)
 	}
 
-	return
+	return bidderRequests, errs
 }
 
 // fpdUserEIDExists determines if req fpd config had User.EIDs
@@ -652,6 +700,12 @@ func extractAndCleanBuyerUIDs(req *openrtb_ext.RequestWrapper) (map[string]strin
 //
 // The goal here is so that Bidders only get Imps and Imp.Ext values which are intended for them.
 func splitImps(imps []openrtb2.Imp, requestValidator ortb.RequestValidator, requestAliases map[string]string, hasStoredAuctionResponses bool, storedBidResponses stored_responses.ImpBidderStoredResp) (map[string][]openrtb2.Imp, error) {
+	return splitImpsFor(imps, requestValidator, requestAliases, hasStoredAuctionResponses, storedBidResponses, nil)
+}
+
+// splitImpsFor is splitImps for only the bidders in include, or for every
+// bidder where include is nil.
+func splitImpsFor(imps []openrtb2.Imp, requestValidator ortb.RequestValidator, requestAliases map[string]string, hasStoredAuctionResponses bool, storedBidResponses stored_responses.ImpBidderStoredResp, include map[string]struct{}) (map[string][]openrtb2.Imp, error) {
 	bidderImps := make(map[string][]openrtb2.Imp)
 
 	for i, imp := range imps {
@@ -683,6 +737,11 @@ func splitImps(imps []openrtb2.Imp, requestValidator ortb.RequestValidator, requ
 		}
 
 		for bidder, bidderExt := range impExtPrebidBidder {
+			if include != nil {
+				if _, ok := include[bidder]; !ok {
+					continue
+				}
+			}
 			impCopy := imp
 
 			if impBidderFPD, exists := impExtPrebidImp[bidder]; exists {

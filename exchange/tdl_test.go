@@ -1,0 +1,360 @@
+package exchange
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prebid/openrtb/v20/openrtb2"
+	"github.com/prebid/prebid-server/v4/adapters"
+	"github.com/prebid/prebid-server/v4/config"
+	"github.com/prebid/prebid-server/v4/currency"
+	"github.com/prebid/prebid-server/v4/errortypes"
+	"github.com/prebid/prebid-server/v4/experiment/adscert"
+	"github.com/prebid/prebid-server/v4/firstpartydata"
+	"github.com/prebid/prebid-server/v4/gdpr"
+	"github.com/prebid/prebid-server/v4/hooks/hookexecution"
+	"github.com/prebid/prebid-server/v4/metrics"
+	metricsConfig "github.com/prebid/prebid-server/v4/metrics/config"
+	"github.com/prebid/prebid-server/v4/openrtb_ext"
+	"github.com/prebid/prebid-server/v4/util/jsonutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	tdlTestTDL       = "https://ex.io/a.txt"
+	tdlTestPublisher = "publisher.example"
+)
+
+// tdlTestBidders are eight bidders, each with its own domain.
+var tdlTestBidders = []string{"appnexus", "criteo", "ix", "openx", "pubmatic", "rubicon", "sovrn", "triplelift"}
+
+// tdlStubPairs pairs the listed receiver domains with the test publisher for
+// the test TDL.
+type tdlStubPairs map[string]bool
+
+func (p tdlStubPairs) Paired(tdl, receiverDomain, publisherDomain string) bool {
+	return tdl == tdlTestTDL && publisherDomain == tdlTestPublisher && p[receiverDomain]
+}
+
+func tdlTestDomain(bidder string) string {
+	return bidder + ".example"
+}
+
+func tdlTestBidderInfos() config.BidderInfos {
+	infos := config.BidderInfos{}
+	for _, bidder := range tdlTestBidders {
+		// OpenRTB 2.6 bidders get user.eids as they are. A 2.5 bidder gets a
+		// copy of the user with the eids moved into user.ext, made per bidder.
+		infos[bidder] = config.BidderInfo{Domain: tdlTestDomain(bidder), OpenRTB: &config.OpenRTBInfo{Version: "2.6"}}
+	}
+	return infos
+}
+
+// tdlTestRequest is a site request for the eight bidders, with a 51Did-like
+// eid labeled with the test TDL where labeled is true.
+func tdlTestRequest(labeled bool) *openrtb2.BidRequest {
+	params := make([]string, 0, len(tdlTestBidders))
+	for _, bidder := range tdlTestBidders {
+		params = append(params, fmt.Sprintf(`"%s":{"placementId":1}`, bidder))
+	}
+	eidExt := json.RawMessage(nil)
+	if labeled {
+		eidExt = json.RawMessage(`{"tdl":["` + tdlTestTDL + `"]}`)
+	}
+	return &openrtb2.BidRequest{
+		ID: "req",
+		Imp: []openrtb2.Imp{{
+			ID:     "imp1",
+			Banner: &openrtb2.Banner{Format: []openrtb2.Format{{W: 300, H: 250}}},
+			Ext:    json.RawMessage(`{"prebid":{"bidder":{` + strings.Join(params, ",") + `}}}`),
+		}},
+		Site: &openrtb2.Site{
+			Page:      "https://www.publisher.example/article",
+			Domain:    "www.publisher.example",
+			Publisher: &openrtb2.Publisher{ID: "pub", Domain: tdlTestPublisher},
+		},
+		Device: &openrtb2.Device{UA: "ua", IP: "132.173.230.74"},
+		User: &openrtb2.User{
+			ID: "user",
+			EIDs: []openrtb2.EID{
+				{Source: "51degrees.com", UIDs: []openrtb2.UID{{ID: "x"}}, Ext: eidExt},
+				{Source: "id5-sync.com", UIDs: []openrtb2.UID{{ID: "y"}}},
+			},
+		},
+	}
+}
+
+func tdlTestSplitter(pairs tdlStubPairs) *requestSplitter {
+	return &requestSplitter{
+		bidderToSyncerKey: map[string]string{},
+		me:                &metrics.MetricsEngineMock{},
+		privacyConfig:     config.Privacy{},
+		gdprPermsBuilder: fakePermissionsBuilder{
+			permissions: &permissionsMock{allowAllBidders: true},
+		}.Builder,
+		bidderInfo: tdlTestBidderInfos(),
+		tdlPairs:   pairs,
+	}
+}
+
+func tdlTestSplit(t *testing.T, pairs tdlStubPairs, req *openrtb2.BidRequest) (map[string]*openrtb2.BidRequest, []BidderRequest, []error) {
+	t.Helper()
+	auctionReq := AuctionRequest{
+		BidRequestWrapper: &openrtb_ext.RequestWrapper{BidRequest: req},
+		UserSyncs:         &emptyUsersync{},
+		TCF2Config:        gdpr.NewTCF2Config(config.TCF2{}, config.AccountGDPR{}),
+	}
+	bidderRequests, _, errs := tdlTestSplitter(pairs).cleanOpenRTBRequests(context.Background(), auctionReq, nil, map[string]float64{})
+	byBidder := make(map[string]*openrtb2.BidRequest, len(bidderRequests))
+	for _, br := range bidderRequests {
+		byBidder[string(br.BidderName)] = br.BidRequest
+	}
+	return byBidder, bidderRequests, errs
+}
+
+func eidSources(req *openrtb2.BidRequest) []string {
+	var sources []string
+	if req.User != nil {
+		for _, eid := range req.User.EIDs {
+			sources = append(sources, eid.Source)
+		}
+	}
+	sort.Strings(sources)
+	return sources
+}
+
+func TestTDLPairedBidderGetsLabeledElement(t *testing.T) {
+	req := tdlTestRequest(true)
+	byBidder, _, errs := tdlTestSplit(t, tdlStubPairs{tdlTestDomain("appnexus"): true}, req)
+	require.Empty(t, errortypes.FatalOnly(errs))
+	require.Len(t, byBidder, len(tdlTestBidders))
+
+	assert.Equal(t, []string{"51degrees.com", "id5-sync.com"}, eidSources(byBidder["appnexus"]))
+	for _, bidder := range tdlTestBidders[1:] {
+		assert.Equal(t, []string{"id5-sync.com"}, eidSources(byBidder[bidder]), bidder)
+	}
+	assert.Len(t, req.User.EIDs, 2, "the request itself is unchanged")
+}
+
+func TestTDLOpenRTB25Bidder(t *testing.T) {
+	req := tdlTestRequest(true)
+	splitter := tdlTestSplitter(tdlStubPairs{tdlTestDomain("appnexus"): true})
+	splitter.bidderInfo["rubicon"] = config.BidderInfo{Domain: tdlTestDomain("rubicon")}
+	splitter.bidderInfo["appnexus"] = config.BidderInfo{Domain: tdlTestDomain("appnexus")}
+	auctionReq := AuctionRequest{
+		BidRequestWrapper: &openrtb_ext.RequestWrapper{BidRequest: req},
+		UserSyncs:         &emptyUsersync{},
+		TCF2Config:        gdpr.NewTCF2Config(config.TCF2{}, config.AccountGDPR{}),
+	}
+	bidderRequests, _, errs := splitter.cleanOpenRTBRequests(context.Background(), auctionReq, nil, map[string]float64{})
+	require.Empty(t, errortypes.FatalOnly(errs))
+	for _, br := range bidderRequests {
+		switch br.BidderName {
+		case "appnexus":
+			assert.Contains(t, string(br.BidRequest.User.Ext), "51degrees.com")
+		case "rubicon":
+			assert.Contains(t, string(br.BidRequest.User.Ext), "id5-sync.com")
+			assert.NotContains(t, string(br.BidRequest.User.Ext), "51degrees.com")
+		}
+	}
+}
+
+// tdlTestGroups applies the rule to the request as the split does, and
+// returns each group's version of the request with its bidders.
+func tdlTestGroups(t *testing.T, pairs tdlStubPairs, req *openrtb2.BidRequest) map[*openrtb2.BidRequest][]string {
+	t.Helper()
+	auctionReq := AuctionRequest{BidRequestWrapper: &openrtb_ext.RequestWrapper{BidRequest: req}}
+	groups, _, err := tdlTestSplitter(pairs).groupByTDL(auctionReq, nil, nil)
+	require.NoError(t, err)
+	versions := make(map[*openrtb2.BidRequest][]string)
+	for _, g := range groups {
+		var bidders []string
+		for bidder := range g.bidders {
+			bidders = append(bidders, bidder)
+		}
+		if g.bidders == nil {
+			bidders = []string{"*"}
+		}
+		sort.Strings(bidders)
+		versions[g.req.BidRequest] = bidders
+	}
+	return versions
+}
+
+func TestTDLTwoVersionsForOnePairedBidder(t *testing.T) {
+	req := tdlTestRequest(true)
+	versions := tdlTestGroups(t, tdlStubPairs{tdlTestDomain("appnexus"): true}, req)
+
+	require.Len(t, versions, 2)
+	assert.Equal(t, []string{"appnexus"}, versions[req], "the paired bidder is split from the request itself")
+	for version, bidders := range versions {
+		if version == req {
+			continue
+		}
+		assert.Len(t, bidders, len(tdlTestBidders)-1)
+		assert.Equal(t, []string{"id5-sync.com"}, eidSources(version))
+		assert.Same(t, req.Site, version.Site, "the site holds no label, so it is shared")
+		assert.Equal(t, &req.Imp[0], &version.Imp[0], "the imps hold no label, so they are shared")
+	}
+
+	// The site holds no label and PBS doesn't copy it per bidder, so every
+	// bidder's request shares it.
+	byBidder, _, _ := tdlTestSplit(t, tdlStubPairs{tdlTestDomain("appnexus"): true}, req)
+	for _, bidder := range tdlTestBidders {
+		assert.Same(t, req.Site, byBidder[bidder].Site, bidder)
+	}
+}
+
+func TestTDLUnpairedBiddersShareOneVersion(t *testing.T) {
+	req := tdlTestRequest(true)
+	versions := tdlTestGroups(t, tdlStubPairs{}, req)
+
+	require.Len(t, versions, 1)
+	for version, bidders := range versions {
+		assert.NotSame(t, req, version)
+		assert.Equal(t, tdlTestBidders, sortedCopy(bidders))
+		assert.Equal(t, []string{"id5-sync.com"}, eidSources(version))
+	}
+}
+
+func TestTDLEveryBidderPairedNothingCopied(t *testing.T) {
+	pairs := tdlStubPairs{}
+	for _, bidder := range tdlTestBidders {
+		pairs[tdlTestDomain(bidder)] = true
+	}
+	req := tdlTestRequest(true)
+	versions := tdlTestGroups(t, pairs, req)
+
+	require.Len(t, versions, 1)
+	assert.Contains(t, versions, req)
+}
+
+func TestTDLNothingLabeledNothingCopied(t *testing.T) {
+	req := tdlTestRequest(false)
+	versions := tdlTestGroups(t, tdlStubPairs{}, req)
+	assert.Equal(t, map[*openrtb2.BidRequest][]string{req: {"*"}}, versions)
+
+	byBidder, _, _ := tdlTestSplit(t, tdlStubPairs{}, req)
+	require.Len(t, byBidder, len(tdlTestBidders))
+	for _, bidder := range tdlTestBidders {
+		assert.Same(t, req.Site, byBidder[bidder].Site, bidder)
+	}
+}
+
+func sortedCopy(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.Strings(out)
+	return out
+}
+
+func TestTDLLabeledRequestIsWithheld(t *testing.T) {
+	req := tdlTestRequest(false)
+	req.Ext = json.RawMessage(`{"tdl":["` + tdlTestTDL + `"]}`)
+	byBidder, _, errs := tdlTestSplit(t, tdlStubPairs{tdlTestDomain("appnexus"): true}, req)
+
+	assert.Len(t, byBidder, 1)
+	assert.Contains(t, byBidder, "appnexus")
+	assert.Len(t, errortypes.WarningOnly(errs), len(tdlTestBidders)-1)
+}
+
+func TestTDLBidderFirstPartyData(t *testing.T) {
+	req := tdlTestRequest(false)
+	labeledUser := &openrtb2.User{
+		ID: "user",
+		EIDs: []openrtb2.EID{
+			{Source: "51degrees.com", UIDs: []openrtb2.UID{{ID: "x"}}, Ext: json.RawMessage(`{"tdl":["` + tdlTestTDL + `"]}`)},
+			{Source: "id5-sync.com", UIDs: []openrtb2.UID{{ID: "y"}}},
+		},
+	}
+	auctionReq := AuctionRequest{
+		BidRequestWrapper: &openrtb_ext.RequestWrapper{BidRequest: req},
+		UserSyncs:         &emptyUsersync{},
+		TCF2Config:        gdpr.NewTCF2Config(config.TCF2{}, config.AccountGDPR{}),
+		FirstPartyData: map[openrtb_ext.BidderName]*firstpartydata.ResolvedFirstPartyData{
+			"appnexus": {User: labeledUser},
+			"rubicon":  {User: labeledUser},
+		},
+	}
+	bidderRequests, _, errs := tdlTestSplitter(tdlStubPairs{tdlTestDomain("appnexus"): true}).cleanOpenRTBRequests(context.Background(), auctionReq, nil, map[string]float64{})
+	require.Empty(t, errortypes.FatalOnly(errs))
+	byBidder := make(map[string]*openrtb2.BidRequest)
+	for _, br := range bidderRequests {
+		byBidder[string(br.BidderName)] = br.BidRequest
+	}
+
+	assert.Equal(t, []string{"51degrees.com", "id5-sync.com"}, eidSources(byBidder["appnexus"]))
+	assert.Equal(t, []string{"id5-sync.com"}, eidSources(byBidder["rubicon"]))
+}
+
+// marshalingBidder is an adapter that sends the request it is given as its
+// body, as most OpenRTB adapters do.
+type marshalingBidder struct{ uri string }
+
+func (b *marshalingBidder) MakeRequests(request *openrtb2.BidRequest, _ *adapters.ExtraRequestInfo) ([]*adapters.RequestData, []error) {
+	body, err := jsonutil.Marshal(request)
+	if err != nil {
+		return nil, []error{err}
+	}
+	return []*adapters.RequestData{{Method: http.MethodPost, Uri: b.uri, Body: body, Headers: http.Header{}}}, nil
+}
+
+func (b *marshalingBidder) MakeBids(*openrtb2.BidRequest, *adapters.RequestData, *adapters.ResponseData) (*adapters.BidderResponse, []error) {
+	return nil, nil
+}
+
+// A receiver that adds a labeled element to data it shares with other
+// receivers, after the requests are built, can't leak the element to a
+// receiver that isn't paired for it. The last check, on the bytes each
+// adapter is about to send, leaves the element out.
+func TestTDLElementAddedMidHandOffDoesNotLeak(t *testing.T) {
+	var mu sync.Mutex
+	sent := make(map[string][]byte)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		sent[r.URL.Path] = body
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	req := tdlTestRequest(false)
+	_, bidderRequests, errs := tdlTestSplit(t, tdlStubPairs{tdlTestDomain("appnexus"): true}, req)
+	require.Empty(t, errortypes.FatalOnly(errs))
+	byBidder := make(map[string]BidderRequest)
+	for _, br := range bidderRequests {
+		byBidder[string(br.BidderName)] = br
+	}
+
+	// The paired bidder's code adds a labeled element to the site, which it
+	// shares with every other bidder's request.
+	paired := byBidder["appnexus"]
+	paired.BidRequest.Site.Content = &openrtb2.Content{
+		Data: []openrtb2.Data{{ID: "labeled", Ext: json.RawMessage(`{"tdl":["` + tdlTestTDL + `"]}`)}},
+	}
+	require.Same(t, paired.BidRequest.Site, byBidder["rubicon"].BidRequest.Site, "the site is shared")
+
+	rates := currency.NewRateConverter(&http.Client{}, time.Duration(1), "", time.Duration(0)).Rates()
+	for _, bidder := range []string{"appnexus", "rubicon"} {
+		adapter := AdaptBidder(&marshalingBidder{uri: server.URL + "/" + bidder}, server.Client(), &config.Configuration{},
+			&metricsConfig.NilMetricsEngine{}, openrtb_ext.BidderName(bidder), nil, "")
+		_, _, errs := adapter.requestBid(context.Background(), byBidder[bidder], rates, &adapters.ExtraRequestInfo{},
+			&adscert.NilSigner{}, bidRequestOptions{}, openrtb_ext.ExtAlternateBidderCodes{}, &hookexecution.EmptyHookExecutor{}, nil)
+		assert.Empty(t, errortypes.FatalOnly(errs), bidder)
+	}
+
+	assert.Contains(t, string(sent["/appnexus"]), `"id":"labeled"`, "the paired bidder gets the element")
+	require.Contains(t, sent, "/rubicon")
+	assert.NotContains(t, string(sent["/rubicon"]), `"id":"labeled"`, "the unpaired bidder doesn't")
+	assert.NotContains(t, string(sent["/rubicon"]), tdlTestTDL)
+}
