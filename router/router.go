@@ -242,6 +242,9 @@ func New(cfg *config.Configuration, rateConvertor *currency.RateConverter) (r *R
 	// register the analytics runner, modules and live GVL Vendor ID ticker task for shutdown
 	r.shutdowns = append(r.shutdowns, shutdown, analyticsRunner.Shutdown, shutdownModules.Shutdown, gvlVendorIDTask.Stop)
 
+	_, stopTDLVerify := startTDLVerify(cfg.TDLVerify, generalHttpClient, nil)
+	r.shutdowns = append(r.shutdowns, stopTDLVerify...)
+
 	cacheClient := pbc.NewClient(cacheHttpClient, &cfg.CacheURL, &cfg.ExtCacheURL, r.MetricsEngine)
 
 	adapters, singleFormatAdapters, adaptersErrs := exchange.BuildAdapters(generalHttpClient, cfg, cfg.BidderInfos, r.MetricsEngine)

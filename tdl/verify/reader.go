@@ -91,7 +91,8 @@ type heldCopy struct {
 
 // NewReader returns a Reader that fetches with a copy of client that sends no
 // cookies and follows no redirects. domains returns the primary
-// organization domain of each receiver at the start of each cycle.
+// organization domain of each receiver at the start of each cycle, and a nil
+// domains names none.
 // noHeadersLifetime is how long a copy is kept when its response carries no
 // caching headers. The Reader holds no pairs until Run first completes.
 // Stop ends the Reader's clock ticker.
@@ -194,7 +195,10 @@ func (r *Reader) Run() error {
 
 	cycle := &cycle{reader: r, results: make(map[string]result)}
 
-	receivers := receiverDomains(r.domains())
+	var receivers []string
+	if r.domains != nil {
+		receivers = receiverDomains(r.domains())
+	}
 	indexes := make([]string, len(receivers))
 	for i, domain := range receivers {
 		indexes[i] = indexURL(domain)
