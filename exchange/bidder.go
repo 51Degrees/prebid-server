@@ -37,6 +37,7 @@ import (
 	"github.com/prebid/prebid-server/v4/errortypes"
 	"github.com/prebid/prebid-server/v4/metrics"
 	"github.com/prebid/prebid-server/v4/openrtb_ext"
+	"github.com/prebid/prebid-server/v4/tdl"
 	"github.com/prebid/prebid-server/v4/util/jsonutil"
 	"golang.org/x/net/context/ctxhttp"
 )
@@ -205,6 +206,7 @@ func (bidder *BidderAdapter) requestBid(ctx context.Context, bidderRequest Bidde
 		}
 		reqData, errs = bidder.Bidder.MakeRequests(bidderRequest.BidRequest, reqInfo)
 		reqData, errs = applyTDLToRequestData(bidderRequest.tdlReceiver, reqData, errs)
+		ctx = withTDLReceiver(ctx, bidderRequest.tdlReceiver)
 
 		if len(reqData) == 0 {
 			// If the adapter failed to generate both requests and errors, this is an error.
@@ -630,7 +632,7 @@ func (bidder *BidderAdapter) doRequestImpl(ctx context.Context, req *adapters.Re
 				// and cannot delay processing. We don't do anything result, as there is not much
 				// we can do about a timeout notification failure. We do not want to get stuck in
 				// a loop of trying to report timeouts to the timeout notifications.
-				go bidder.doTimeoutNotification(tb, req, logger)
+				go bidder.doTimeoutNotification(tb, req, tdlReceiverFrom(ctx), logger)
 			}
 		}
 		return &httpCallInfo{
@@ -670,11 +672,26 @@ func (bidder *BidderAdapter) doRequestImpl(ctx context.Context, req *adapters.Re
 	}
 }
 
-func (bidder *BidderAdapter) doTimeoutNotification(timeoutBidder adapters.TimeoutBidder, req *adapters.RequestData, logger util.LogMsg) {
+func (bidder *BidderAdapter) doTimeoutNotification(timeoutBidder adapters.TimeoutBidder, req *adapters.RequestData, receiver *tdl.Receiver, logger util.LogMsg) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
 	toReq, errMakeTimeoutNotification := timeoutBidder.MakeTimeoutNotification(req)
+	if toReq != nil && errMakeTimeoutNotification == nil && receiver != nil {
+		// The notification goes to the bidder, so the TDL rule applies to its
+		// body as to the bidder's requests.
+		body, err := receiver.Body(toReq.Body)
+		if err != nil {
+			bidder.me.RecordTimeoutNotice(false)
+			if bidder.config.Debug.TimeoutNotification.Log {
+				util.LogRandomSample(fmt.Sprintf("TimeoutNotification: not sent by the TDL rule: %s", err.Error()), logger, bidder.config.Debug.TimeoutNotification.SamplingRate)
+			}
+			return
+		}
+		notification := *toReq
+		notification.Body = body
+		toReq = &notification
+	}
 	if toReq != nil && errMakeTimeoutNotification == nil {
 		httpReq, err := http.NewRequest(toReq.Method, toReq.Uri, bytes.NewBuffer(toReq.Body))
 		if err == nil {

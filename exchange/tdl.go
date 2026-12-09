@@ -1,6 +1,7 @@
 package exchange
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -240,6 +241,23 @@ func legacyRequestExt(req *openrtb_ext.RequestWrapper) (*openrtb_ext.ExtRequest,
 		legacy.Prebid = *prebid
 	}
 	return legacy, nil
+}
+
+type tdlReceiverKey struct{}
+
+// withTDLReceiver carries the bidder's receiver to the HTTP calls made for
+// it, so that a timeout notification, which goes to the same bidder, gets
+// the same rule.
+func withTDLReceiver(ctx context.Context, r *tdl.Receiver) context.Context {
+	if r == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, tdlReceiverKey{}, r)
+}
+
+func tdlReceiverFrom(ctx context.Context) *tdl.Receiver {
+	r, _ := ctx.Value(tdlReceiverKey{}).(*tdl.Receiver)
+	return r
 }
 
 // applyTDLToRequestData applies the TDL rule to each body the adapter built,

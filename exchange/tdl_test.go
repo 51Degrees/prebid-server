@@ -25,6 +25,7 @@ import (
 	"github.com/prebid/prebid-server/v4/metrics"
 	metricsConfig "github.com/prebid/prebid-server/v4/metrics/config"
 	"github.com/prebid/prebid-server/v4/openrtb_ext"
+	"github.com/prebid/prebid-server/v4/tdl"
 	"github.com/prebid/prebid-server/v4/util/jsonutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -439,4 +440,60 @@ func TestTDLLabelAddedAfterParsingIsSeen(t *testing.T) {
 	require.Empty(t, errortypes.FatalOnly(errs))
 	assert.Contains(t, eidSources(byBidder["appnexus"]), "added.example")
 	assert.NotContains(t, eidSources(byBidder["rubicon"]), "added.example")
+}
+
+// labelingNotifier is a timeout bidder whose notification body holds a
+// labeled element, as one built from data the adapter kept could.
+type labelingNotifier struct{ uri string }
+
+func (b *labelingNotifier) MakeRequests(*openrtb2.BidRequest, *adapters.ExtraRequestInfo) ([]*adapters.RequestData, []error) {
+	return nil, nil
+}
+
+func (b *labelingNotifier) MakeBids(*openrtb2.BidRequest, *adapters.RequestData, *adapters.ResponseData) (*adapters.BidderResponse, []error) {
+	return nil, nil
+}
+
+func (b *labelingNotifier) MakeTimeoutNotification(*adapters.RequestData) (*adapters.RequestData, error) {
+	return &adapters.RequestData{Method: http.MethodPost, Uri: b.uri, Headers: http.Header{},
+		Body: []byte(`{"id":"req","user":{"eids":[{"source":"51degrees.com","ext":{"tdl":["` + tdlTestTDL + `"]}},{"source":"id5-sync.com"}]}}`)}, nil
+}
+
+func TestTDLTimeoutNotification(t *testing.T) {
+	bodies := make(chan []byte, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies <- body
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	h := tdl.NewHandOff(tdlStubPairs{tdlTestDomain("appnexus"): true}, tdlTestPublisher)
+	notifier := &labelingNotifier{uri: server.URL}
+	bidder := &BidderAdapter{Bidder: notifier, Client: server.Client(), me: &metricsConfig.NilMetricsEngine{}}
+
+	bidder.doTimeoutNotification(notifier, &adapters.RequestData{Headers: http.Header{}}, h.Receiver(tdlTestDomain("appnexus")), nil)
+	paired := <-bodies
+	assert.Contains(t, string(paired), "51degrees.com", "the paired bidder's notification keeps the element")
+
+	bidder.doTimeoutNotification(notifier, &adapters.RequestData{Headers: http.Header{}}, h.Receiver(tdlTestDomain("rubicon")), nil)
+	unpaired := <-bodies
+	assert.NotContains(t, string(unpaired), "51degrees.com", "the unpaired bidder's notification leaves it out")
+	assert.NotContains(t, string(unpaired), tdlTestTDL)
+	assert.Contains(t, string(unpaired), "id5-sync.com")
+
+	// A timed-out call passes the bidder's receiver on to its notification.
+	ctx, cancel := context.WithDeadline(withTDLReceiver(context.Background(), h.Receiver(tdlTestDomain("rubicon"))), time.Now())
+	defer cancel()
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(50 * time.Millisecond)
+	}))
+	defer slow.Close()
+	bidder.doRequestImpl(ctx, &adapters.RequestData{Method: http.MethodPost, Uri: slow.URL, Headers: http.Header{}}, func(string, ...any) {}, time.Now(), nil)
+	select {
+	case body := <-bodies:
+		assert.NotContains(t, string(body), "51degrees.com")
+	case <-time.After(2 * time.Second):
+		t.Fatal("no timeout notification sent")
+	}
 }
