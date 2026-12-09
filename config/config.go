@@ -1388,6 +1388,7 @@ func setBidderDefaults(v *viper.Viper, bidder string) {
 	v.BindEnv(adapterCfgPrefix + ".modifyingVastXmlAllowed")
 	v.BindEnv(adapterCfgPrefix + ".debug.allow")
 	v.BindEnv(adapterCfgPrefix + ".gvlVendorID")
+	v.BindEnv(adapterCfgPrefix + ".domain")
 	v.BindEnv(adapterCfgPrefix + ".usersync_url")
 	v.BindEnv(adapterCfgPrefix + ".experiment.adsCert.enabled")
 	v.BindEnv(adapterCfgPrefix + ".platform_id")

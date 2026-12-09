@@ -36,6 +36,14 @@ type BidderInfo struct {
 	Debug                   *DebugInfo        `yaml:"debug" mapstructure:"debug"`
 	Geoscope                []string          `yaml:"geoscope" mapstructure:"geoscope"`
 	GVLVendorID             uint16            `yaml:"gvlVendorID" mapstructure:"gvlVendorID"`
+	// Domain is the primary organization domain of the party behind the
+	// bidder, such as example.com, on which the party publishes its TDL
+	// Verify index and lists. It is written in lower case ASCII, with an
+	// internationalized name in its xn-- form, and with no scheme, port,
+	// path or trailing dot. A bidder with no domain is never a pair for a
+	// TDL, so data labeled with a TDL is left out of its requests.
+	// https://github.com/jwrosewell/data-labels/blob/main/TDL-Verify.md
+	Domain string `yaml:"domain" mapstructure:"domain"`
 
 	Syncer *Syncer `yaml:"userSync" mapstructure:"userSync"`
 
@@ -370,7 +378,8 @@ func processBidderAliases(aliasNillableFieldsByBidder map[string]aliasNillableFi
 		parentBidderInfo := bidderInfos[aliasBidderInfo.AliasOf]
 		// Note: The aliasBidderInfo.GVLVendorID is intentionally never set to the parent's
 		// GVLVendorID. Each alias must declare its own GVL Vendor ID, as inheriting from the
-		// parent is not safe for legal reasons.
+		// parent is not safe for legal reasons. The same holds for Domain, which
+		// names the organization that agrees terms, so it is never inherited.
 		if aliasBidderInfo.AppSecret == "" {
 			aliasBidderInfo.AppSecret = parentBidderInfo.AppSecret
 		}
@@ -529,12 +538,58 @@ func validateInfo(bidder BidderInfo, infos BidderInfos, bidderName string) error
 	if err := validateCapabilities(bidder.Capabilities, bidderName); err != nil {
 		return err
 	}
+	if err := validateDomain(bidder.Domain, bidderName); err != nil {
+		return err
+	}
 	if len(bidder.AliasOf) > 0 {
 		if err := validateAliasCapabilities(bidder, infos, bidderName); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// validateDomain checks that a bidder's primary organization domain, where
+// one is given, is a domain name as TDL Verify lists write it, so that it
+// matches the lines of other parties' lists exactly.
+func validateDomain(domain string, bidderName string) error {
+	if domain == "" {
+		return nil
+	}
+	if domain != strings.ToLower(domain) || !isDomainName(domain) {
+		return fmt.Errorf("invalid domain %q for adapter: %s, expected a lower case domain name such as example.com with no scheme, port, path or trailing dot", domain, bidderName)
+	}
+	return nil
+}
+
+// isDomainName reports whether s is an ASCII domain name of at least two
+// labels, each of letters, digits and hyphens, not starting or ending with a
+// hyphen, and at most 63 characters long.
+func isDomainName(s string) bool {
+	const maxDomainLengthChars = 253
+	const maxLabelLengthChars = 63
+	if len(s) > maxDomainLengthChars {
+		return false
+	}
+	labels := strings.Split(s, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > maxLabelLengthChars {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func validateMaintainer(info *MaintainerInfo, bidderName string) error {
@@ -724,6 +779,9 @@ func applyBidderInfoConfigOverrides(configBidderInfos nillableFieldBidderInfos, 
 		}
 		if configBidderInfo.bidderInfo.GVLVendorID > 0 {
 			mergedBidderInfo.GVLVendorID = configBidderInfo.bidderInfo.GVLVendorID
+		}
+		if configBidderInfo.bidderInfo.Domain != "" {
+			mergedBidderInfo.Domain = configBidderInfo.bidderInfo.Domain
 		}
 		if configBidderInfo.bidderInfo.XAPI.Username != "" {
 			mergedBidderInfo.XAPI.Username = configBidderInfo.bidderInfo.XAPI.Username

@@ -40,6 +40,7 @@ modifyingVastXmlAllowed: true
 debug:
   allow: true
 gvlVendorID: 42
+domain: example.com
 experiment:
   adsCert:
     enabled: true
@@ -201,6 +202,7 @@ func TestProcessBidderInfo(t *testing.T) {
 						},
 					},
 					ExtraAdapterInfo: "extra-info",
+					Domain:           "example.com",
 					GVLVendorID:      42,
 					Maintainer: &MaintainerInfo{
 						Email: "some-email@domain.com",
@@ -2152,6 +2154,18 @@ func TestApplyBidderInfoConfigOverrides(t *testing.T) {
 			expectedBidderInfos:    BidderInfos{"a": {ExtraAdapterInfo: "override", Syncer: &Syncer{Key: "override"}}},
 		},
 		{
+			description:            "Don't override Domain",
+			givenFsBidderInfos:     BidderInfos{"a": {Domain: "original.example"}},
+			givenConfigBidderInfos: nillableFieldBidderInfos{"a": {bidderInfo: BidderInfo{Syncer: &Syncer{Key: "override"}}}},
+			expectedBidderInfos:    BidderInfos{"a": {Domain: "original.example", Syncer: &Syncer{Key: "override"}}},
+		},
+		{
+			description:            "Override Domain",
+			givenFsBidderInfos:     BidderInfos{"a": {Domain: "original.example"}},
+			givenConfigBidderInfos: nillableFieldBidderInfos{"a": {bidderInfo: BidderInfo{Domain: "override.example", Syncer: &Syncer{Key: "override"}}}},
+			expectedBidderInfos:    BidderInfos{"a": {Domain: "override.example", Syncer: &Syncer{Key: "override"}}},
+		},
+		{
 			description:            "Don't override Maintainer",
 			givenFsBidderInfos:     BidderInfos{"a": {Maintainer: &MaintainerInfo{Email: "original"}}},
 			givenConfigBidderInfos: nillableFieldBidderInfos{"a": {bidderInfo: BidderInfo{Syncer: &Syncer{Key: "override"}}}},
@@ -2390,6 +2404,7 @@ func TestReadFullYamlBidderConfig(t *testing.T) {
 				Email: "some-email@domain.com",
 			},
 			GVLVendorID: 42,
+			Domain:      "example.com",
 			Capabilities: &CapabilitiesInfo{
 				App: &PlatformInfo{
 					MediaTypes: []openrtb_ext.BidType{openrtb_ext.BidTypeBanner, openrtb_ext.BidTypeVideo, openrtb_ext.BidTypeNative},
@@ -2528,6 +2543,79 @@ func TestValidateGeoscope(t *testing.T) {
 			if tc.expectErr {
 				assert.Error(t, err)
 				assert.Contains(t, err.Error(), tc.errMsg)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestReadDomain(t *testing.T) {
+	testCases := []struct {
+		name           string
+		yaml           string
+		expectedDomain string
+	}{
+		{
+			name:           "present",
+			yaml:           "domain: example.com\ngvlVendorID: 42\n",
+			expectedDomain: "example.com",
+		},
+		{
+			name:           "absent",
+			yaml:           testSimpleYAML,
+			expectedDomain: "",
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			reader := StubInfoReader{mockBidderInfos: map[string][]byte{"bidderA.yaml": []byte(test.yaml)}}
+			infos, err := processBidderInfos(reader, mockNormalizeBidderName)
+			require.NoError(t, err)
+			assert.Equal(t, test.expectedDomain, infos["bidderA"].Domain)
+		})
+	}
+}
+
+func TestAliasDoesNotInheritDomain(t *testing.T) {
+	reader := StubInfoReader{mockBidderInfos: map[string][]byte{
+		"bidderA.yaml": []byte("domain: parent.example\n"),
+		"bidderB.yaml": []byte(testSimpleAliasYAML),
+	}}
+	infos, err := processBidderInfos(reader, mockNormalizeBidderName)
+	require.NoError(t, err)
+	assert.Equal(t, "parent.example", infos["bidderA"].Domain)
+	assert.Equal(t, "", infos["bidderB"].Domain)
+}
+
+func TestValidateDomain(t *testing.T) {
+	testCases := []struct {
+		name      string
+		domain    string
+		expectErr bool
+	}{
+		{name: "empty", domain: "", expectErr: false},
+		{name: "two-labels", domain: "example.com", expectErr: false},
+		{name: "subdomain", domain: "eu.ssp.example", expectErr: false},
+		{name: "hyphen-and-digits", domain: "ad-tech2.example", expectErr: false},
+		{name: "punycode", domain: "xn--bcher-kva.example", expectErr: false},
+		{name: "upper-case", domain: "Example.com", expectErr: true},
+		{name: "one-label", domain: "localhost", expectErr: true},
+		{name: "scheme", domain: "https://example.com", expectErr: true},
+		{name: "port", domain: "example.com:443", expectErr: true},
+		{name: "path", domain: "example.com/tdl", expectErr: true},
+		{name: "trailing-dot", domain: "example.com.", expectErr: true},
+		{name: "leading-hyphen", domain: "-example.com", expectErr: true},
+		{name: "unicode", domain: "bücher.example", expectErr: true},
+		{name: "long-label", domain: strings.Repeat("a", 64) + ".example", expectErr: true},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateDomain(test.domain, "bidderA")
+			if test.expectErr {
+				assert.Error(t, err)
 			} else {
 				assert.NoError(t, err)
 			}
