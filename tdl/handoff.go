@@ -52,14 +52,11 @@ type pairKey struct {
 // primary organization domain. With nil pairs, or no publisher domain, no
 // receiver is a pair for any TDL.
 func NewHandOff(pairs Pairs, publisherDomain string) *HandOff {
+	// The maps are made when first written, so a hand-off with nothing
+	// labeled makes none.
 	return &HandOff{
-		pairs:         pairs,
-		publisher:     normalizeDomain(publisherDomain),
-		index:         make(map[string]int),
-		scanned:       make(map[identity]*node),
-		scannedSlices: make(map[identity]*sliceNode),
-		versions:      make(map[versionKey]reflect.Value),
-		paired:        make(map[pairKey]bool),
+		pairs:     pairs,
+		publisher: normalizeDomain(publisherDomain),
 	}
 }
 
@@ -96,6 +93,9 @@ func (h *HandOff) setIndex(tdls []string) int {
 	}
 	i := len(h.sets)
 	h.sets = append(h.sets, tdls)
+	if h.index == nil {
+		h.index = make(map[string]int)
+	}
 	h.index[key] = i
 	return i
 }
@@ -170,6 +170,9 @@ func (h *HandOff) pairedForAll(tdls []string, receiver string) bool {
 		ok, known := h.paired[key]
 		if !known {
 			ok = h.pairs.Paired(tdl, receiver, h.publisher)
+			if h.paired == nil {
+				h.paired = make(map[pairKey]bool)
+			}
 			h.paired[key] = ok
 		}
 		if !ok {

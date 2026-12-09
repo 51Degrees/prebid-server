@@ -100,7 +100,9 @@ type identity struct {
 
 func (h *HandOff) scanStruct(v reflect.Value) (*node, error) {
 	plan := planFor(v.Type())
-	n := &node{set: noSet}
+	// The node is a value until the struct is found to hold a label, so a
+	// struct with none costs no allocation.
+	n := node{set: noSet}
 	if plan.ext >= 0 {
 		ext := json.RawMessage(v.Field(plan.ext).Bytes())
 		if mayHoldLabel(ext) {
@@ -146,7 +148,9 @@ func (h *HandOff) scanStruct(v reflect.Value) (*node, error) {
 	if n.set == noSet && n.ext == nil && n.fields == nil {
 		return nil, nil
 	}
-	return n, nil
+	out := new(node)
+	*out = n
+	return out, nil
 }
 
 func (h *HandOff) scanPointer(p reflect.Value) (*node, error) {
@@ -161,7 +165,9 @@ func (h *HandOff) scanPointer(p reflect.Value) (*node, error) {
 	if err != nil {
 		return nil, err
 	}
-	h.scanned[id] = n
+	if n != nil {
+		h.remember(id, n)
+	}
 	return n, nil
 }
 
@@ -193,7 +199,12 @@ func (h *HandOff) scanSlice(s reflect.Value, kind fieldKind) (*sliceNode, error)
 			sn.mask.union(child.mask)
 		}
 	}
-	h.scannedSlices[id] = sn
+	if sn != nil {
+		if h.scannedSlices == nil {
+			h.scannedSlices = make(map[identity]*sliceNode)
+		}
+		h.scannedSlices[id] = sn
+	}
 	return sn, nil
 }
 
@@ -272,6 +283,9 @@ func (h *HandOff) versionPointer(p reflect.Value, n *node, allowed bitset) (refl
 	if out, ok := h.versions[key]; ok {
 		return out, nil
 	}
+	if h.versions == nil {
+		h.versions = make(map[versionKey]reflect.Value)
+	}
 	s, gone, err := h.versionStruct(p.Elem(), n, allowed)
 	if err != nil {
 		return reflect.Value{}, err
@@ -294,6 +308,9 @@ func (h *HandOff) versionSlice(s reflect.Value, sn *sliceNode, kind fieldKind, a
 	}
 	if out, ok := h.versions[key]; ok {
 		return out, nil
+	}
+	if h.versions == nil {
+		h.versions = make(map[versionKey]reflect.Value)
 	}
 	out := reflect.MakeSlice(s.Type(), 0, s.Len())
 	h.copies++
@@ -327,4 +344,11 @@ func (h *HandOff) versionSlice(s reflect.Value, sn *sliceNode, kind fieldKind, a
 	}
 	h.versions[key] = out
 	return out, nil
+}
+
+func (h *HandOff) remember(id identity, n *node) {
+	if h.scanned == nil {
+		h.scanned = make(map[identity]*node)
+	}
+	h.scanned[id] = n
 }
