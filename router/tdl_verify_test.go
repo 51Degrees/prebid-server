@@ -48,3 +48,15 @@ func TestStartTDLVerify(t *testing.T) {
 		})
 	}
 }
+
+func TestBidderDomains(t *testing.T) {
+	infos := config.BidderInfos{
+		"a":        {Domain: "b.example"},
+		"b":        {Domain: "a.example"},
+		"alias":    {Domain: "a.example"},
+		"none":     {},
+		"disabled": {Domain: "c.example", Disabled: true},
+	}
+	assert.Equal(t, []string{"a.example", "b.example"}, bidderDomains(infos))
+	assert.Empty(t, bidderDomains(config.BidderInfos{}))
+}
