@@ -25,21 +25,33 @@ func startTDLVerify(cfg config.TDLVerify, client *http.Client, receiverDomains f
 	return reader, []func(){refresh.Stop, reader.Stop}
 }
 
-// bidderDomains returns the primary organization domains that the enabled
-// bidders' information names, each once and in order, which are the
+// receiverDomains returns, each once and in order, the primary
+// organization domains of every receiver the host configures: the enabled
+// bidders, the analytics modules and the hook modules. They are the
 // receivers whose TDL Verify lists the reader reads.
-func bidderDomains(infos config.BidderInfos) []string {
+func receiverDomains(cfg *config.Configuration) []string {
 	seen := make(map[string]struct{})
 	domains := make([]string, 0)
-	for _, info := range infos {
-		if !info.IsEnabled() || info.Domain == "" {
-			continue
+	add := func(domain string) {
+		if domain == "" {
+			return
 		}
-		if _, ok := seen[info.Domain]; ok {
-			continue
+		if _, ok := seen[domain]; ok {
+			return
 		}
-		seen[info.Domain] = struct{}{}
-		domains = append(domains, info.Domain)
+		seen[domain] = struct{}{}
+		domains = append(domains, domain)
+	}
+	for _, info := range cfg.BidderInfos {
+		if info.IsEnabled() {
+			add(info.Domain)
+		}
+	}
+	for _, domain := range cfg.Analytics.Domains() {
+		add(domain)
+	}
+	for _, domain := range cfg.Hooks.Modules.Domains() {
+		add(domain)
 	}
 	sort.Strings(domains)
 	return domains

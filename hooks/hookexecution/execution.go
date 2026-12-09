@@ -71,10 +71,16 @@ func executeGroup[H any, P any](
 	rejected := make(chan struct{})
 	resp := make(chan hookResponse[P], len(group.Hooks))
 
+	versions := newTDLPayloads(executionCtx.tdl, payload)
 	for _, hook := range group.Hooks {
 		mCtx := executionCtx.getModuleContext(hook.Module)
 		mCtx.HookImplCode = hook.Code
-		newPayload := handleModuleActivities(hook.Code, executionCtx.activityControl, payload, executionCtx.account)
+		modulePayload, ok := forModule(versions, hook.Module, payload)
+		if !ok {
+			// The module may get none of the payload, so its hook isn't called.
+			continue
+		}
+		newPayload := handleModuleActivities(hook.Code, executionCtx.activityControl, modulePayload, executionCtx.account)
 		wg.Add(1)
 		go func(hw hooks.HookWrapper[H], moduleCtx hookstage.ModuleInvocationContext) {
 			defer wg.Done()

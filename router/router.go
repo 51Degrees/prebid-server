@@ -25,6 +25,7 @@ import (
 	"github.com/prebid/prebid-server/v4/floors"
 	"github.com/prebid/prebid-server/v4/gdpr"
 	"github.com/prebid/prebid-server/v4/hooks"
+	"github.com/prebid/prebid-server/v4/hooks/hookexecution"
 	"github.com/prebid/prebid-server/v4/logger"
 	"github.com/prebid/prebid-server/v4/macros"
 	"github.com/prebid/prebid-server/v4/metrics"
@@ -218,7 +219,12 @@ func New(cfg *config.Configuration, rateConvertor *currency.RateConverter) (r *R
 	r.MetricsEngine = metricsConf.NewMetricsEngine(cfg, openrtb_ext.CoreBidderNames(), syncerKeys, moduleStageNames)
 	shutdown, fetcher, ampFetcher, accounts, categoriesFetcher, videoFetcher, storedRespFetcher := storedRequestsConf.NewStoredRequests(cfg, r.MetricsEngine, generalHttpClient, r.Router)
 
-	analyticsRunner := analyticsBuild.New(&cfg.Analytics)
+	tdlReceiverDomains := receiverDomains(cfg)
+	tdlPairs, stopTDLVerify := startTDLVerify(cfg.TDLVerify, generalHttpClient, func() []string { return tdlReceiverDomains })
+	r.shutdowns = append(r.shutdowns, stopTDLVerify...)
+	hookexecution.SetTDL(tdlPairs, cfg.Hooks.Modules.Domains())
+
+	analyticsRunner := analyticsBuild.NewWithTDL(&cfg.Analytics, tdlPairs)
 
 	paramsValidator, err := openrtb_ext.NewBidderParamsValidator(schemaDirectory)
 	if err != nil {
@@ -241,10 +247,6 @@ func New(cfg *config.Configuration, rateConvertor *currency.RateConverter) (r *R
 
 	// register the analytics runner, modules and live GVL Vendor ID ticker task for shutdown
 	r.shutdowns = append(r.shutdowns, shutdown, analyticsRunner.Shutdown, shutdownModules.Shutdown, gvlVendorIDTask.Stop)
-
-	tdlReceiverDomains := bidderDomains(cfg.BidderInfos)
-	tdlPairs, stopTDLVerify := startTDLVerify(cfg.TDLVerify, generalHttpClient, func() []string { return tdlReceiverDomains })
-	r.shutdowns = append(r.shutdowns, stopTDLVerify...)
 
 	cacheClient := pbc.NewClient(cacheHttpClient, &cfg.CacheURL, &cfg.ExtCacheURL, r.MetricsEngine)
 

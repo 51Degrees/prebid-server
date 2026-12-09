@@ -49,14 +49,20 @@ func TestStartTDLVerify(t *testing.T) {
 	}
 }
 
-func TestBidderDomains(t *testing.T) {
-	infos := config.BidderInfos{
-		"a":        {Domain: "b.example"},
-		"b":        {Domain: "a.example"},
-		"alias":    {Domain: "a.example"},
-		"none":     {},
-		"disabled": {Domain: "c.example", Disabled: true},
+func TestReceiverDomains(t *testing.T) {
+	cfg := &config.Configuration{
+		BidderInfos: config.BidderInfos{
+			"a":        {Domain: "b.example"},
+			"b":        {Domain: "a.example"},
+			"alias":    {Domain: "a.example"},
+			"none":     {},
+			"disabled": {Domain: "c.example", Disabled: true},
+		},
+		Analytics: config.Analytics{Agma: config.AgmaAnalytics{Domain: "agma.example"}},
+		Hooks: config.Hooks{Modules: config.Modules{
+			"vendor": {"module": map[string]interface{}{"enabled": true, "domain": "module.example"}},
+		}},
 	}
-	assert.Equal(t, []string{"a.example", "b.example"}, bidderDomains(infos))
-	assert.Empty(t, bidderDomains(config.BidderInfos{}))
+	assert.Equal(t, []string{"a.example", "agma.example", "b.example", "module.example"}, receiverDomains(cfg))
+	assert.Empty(t, receiverDomains(&config.Configuration{}))
 }
