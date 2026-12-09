@@ -1,6 +1,7 @@
 package tdl
 
 import (
+	"encoding/json"
 	"net/url"
 	"strings"
 
@@ -57,4 +58,18 @@ func registrableDomain(host string) string {
 		return ""
 	}
 	return d
+}
+
+// PublisherDomainJSON is PublisherDomain for a request still held as JSON
+// bytes. It returns empty where the bytes aren't a request.
+func PublisherDomainJSON(data []byte) string {
+	var req struct {
+		Site *openrtb2.Site `json:"site"`
+		App  *openrtb2.App  `json:"app"`
+		DOOH *openrtb2.DOOH `json:"dooh"`
+	}
+	if err := json.Unmarshal(data, &req); err != nil {
+		return ""
+	}
+	return PublisherDomain(&openrtb2.BidRequest{Site: req.Site, App: req.App, DOOH: req.DOOH})
 }

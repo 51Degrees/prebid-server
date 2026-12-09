@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"unsafe"
 )
 
 // ErrWithheld means the data a receiver would get is itself an element the
@@ -34,6 +35,8 @@ type HandOff struct {
 	scanned       map[identity]*node
 	scannedSlices map[identity]*sliceNode
 	versions      map[versionKey]reflect.Value
+	scannedJSON   map[identity]*jsonNode
+	jsonVersions  map[versionKey][]byte
 	paired        map[pairKey]bool
 	all           bitset
 	copies        int
@@ -212,5 +215,79 @@ func (r *Receiver) Body(body []byte) ([]byte, error) {
 	if removed {
 		return nil, ErrWithheld
 	}
+	return out, nil
+}
+
+// ScanJSON finds the labeled elements in JSON bytes, such as the body of
+// an auction request before it is parsed, where an element can carry its
+// TDLs in tdl as well as in ext.tdl, and reports whether there are any.
+func (h *HandOff) ScanJSON(data []byte) (bool, error) {
+	n, err := h.scanJSONRoot(data)
+	if err != nil || n == nil {
+		return false, err
+	}
+	h.all.union(n.mask)
+	return true, nil
+}
+
+func (h *HandOff) scanJSONRoot(data []byte) (*jsonNode, error) {
+	id := identity{length: len(data)}
+	if len(data) > 0 {
+		id.pointer = uintptr(unsafe.Pointer(unsafe.SliceData(data)))
+	}
+	if n, ok := h.scannedJSON[id]; ok {
+		return n, nil
+	}
+	n, err := h.scanJSON(data, false)
+	if err != nil {
+		return nil, err
+	}
+	if h.scannedJSON == nil {
+		h.scannedJSON = make(map[identity]*jsonNode)
+	}
+	h.scannedJSON[id] = n
+	return n, nil
+}
+
+// VersionJSON returns the receiver's version of JSON bytes. It is data
+// itself where the receiver may get every labeled element in it, and nil
+// with ErrWithheld where data is itself an element the receiver may not
+// get. Receivers that may get the same labeled elements get the same bytes.
+func VersionJSON(r *Receiver, data []byte) ([]byte, error) {
+	h := r.h
+	n, err := h.scanJSONRoot(data)
+	if err != nil {
+		return nil, err
+	}
+	if n == nil {
+		return data, nil
+	}
+	h.all.union(n.mask)
+	allowed := r.allowedSets()
+	if n.mask.subsetOf(allowed) {
+		return data, nil
+	}
+	key := versionKey{
+		id:   identity{pointer: uintptr(unsafe.Pointer(unsafe.SliceData(data))), length: len(data)},
+		mask: allowed.intersect(n.mask).key(),
+	}
+	if out, ok := h.jsonVersions[key]; ok {
+		if out == nil {
+			return nil, ErrWithheld
+		}
+		return out, nil
+	}
+	out, removed, err := h.versionJSON(data, n, allowed)
+	if err != nil {
+		return nil, err
+	}
+	if h.jsonVersions == nil {
+		h.jsonVersions = make(map[versionKey][]byte)
+	}
+	if removed {
+		h.jsonVersions[key] = nil
+		return nil, ErrWithheld
+	}
+	h.jsonVersions[key] = out
 	return out, nil
 }
