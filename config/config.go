@@ -177,6 +177,8 @@ func (cfg *Configuration) validate(v *viper.Viper) []error {
 	errs = cfg.GDPR.validate(v, errs)
 	errs = cfg.CurrencyConverter.validate(errs)
 	errs = cfg.TDLVerify.validate(errs)
+	errs = cfg.Analytics.validateDomains(errs)
+	errs = cfg.Hooks.Modules.validateDomains(errs)
 	errs = cfg.Debug.validate(errs)
 	errs = cfg.ExtCacheURL.validate(errs)
 	errs = cfg.AccountDefaults.PriceFloors.validate(errs)
@@ -487,6 +489,31 @@ type Analytics struct {
 	Pubstack Pubstack      `mapstructure:"pubstack"`
 }
 
+// Domains returns the primary organization domain of each analytics module
+// that names one, keyed by the module's name.
+func (a *Analytics) Domains() map[string]string {
+	domains := make(map[string]string)
+	for name, domain := range map[string]string{
+		"filelogger": a.File.Domain,
+		"agma":       a.Agma.Domain,
+		"pubstack":   a.Pubstack.Domain,
+	} {
+		if domain != "" {
+			domains[name] = domain
+		}
+	}
+	return domains
+}
+
+func (a *Analytics) validateDomains(errs []error) []error {
+	for name, domain := range a.Domains() {
+		if err := validateDomain(domain, "analytics."+name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
 type CurrencyConverter struct {
 	FetchURL                 string `mapstructure:"fetch_url"`
 	FetchTimeoutMilliseconds int    `mapstructure:"fetch_timeout_ms"`
@@ -505,6 +532,11 @@ func (cfg *CurrencyConverter) validate(errs []error) []error {
 }
 
 type AgmaAnalytics struct {
+	// Domain is the primary organization domain of the party that receives
+	// this module's data, on which it publishes its TDL Verify lists. With
+	// none the module is never a pair for a TDL, so data labeled with a TDL
+	// is left out of what it gets.
+	Domain   string                    `mapstructure:"domain"`
 	Enabled  bool                      `mapstructure:"enabled"`
 	Endpoint AgmaAnalyticsHttpEndpoint `mapstructure:"endpoint"`
 	Buffers  AgmaAnalyticsBuffer       `mapstructure:"buffers"`
@@ -531,10 +563,20 @@ type AgmaAnalyticsAccount struct {
 
 // FileLogs Corresponding config for FileLogger as a PBS Analytics Module
 type FileLogs struct {
+	// Domain is the primary organization domain of the party that receives
+	// this module's data, on which it publishes its TDL Verify lists. With
+	// none the module is never a pair for a TDL, so data labeled with a TDL
+	// is left out of what it gets.
+	Domain   string `mapstructure:"domain"`
 	Filename string `mapstructure:"filename"`
 }
 
 type Pubstack struct {
+	// Domain is the primary organization domain of the party that receives
+	// this module's data, on which it publishes its TDL Verify lists. With
+	// none the module is never a pair for a TDL, so data labeled with a TDL
+	// is left out of what it gets.
+	Domain      string         `mapstructure:"domain"`
 	Enabled     bool           `mapstructure:"enabled"`
 	ScopeId     string         `mapstructure:"scopeid"`
 	IntakeUrl   string         `mapstructure:"endpoint"`

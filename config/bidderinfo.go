@@ -557,7 +557,7 @@ func validateDomain(domain string, bidderName string) error {
 		return nil
 	}
 	if domain != strings.ToLower(domain) || !isDomainName(domain) {
-		return fmt.Errorf("invalid domain %q for adapter: %s, expected a lower case domain name such as example.com with no scheme, port, path or trailing dot", domain, bidderName)
+		return fmt.Errorf("invalid domain %q for %s, expected a lower case domain name such as example.com with no scheme, port, path or trailing dot", domain, bidderName)
 	}
 	return nil
 }
