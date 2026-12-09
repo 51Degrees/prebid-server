@@ -124,3 +124,24 @@ func TestTDLAnalyticsAccountWithholding(t *testing.T) {
 	assert.Equal(t, 1, eidCount(recorders["paired"].auction))
 	assert.Same(t, recorders["paired"].auction, recorders["unpaired1"].auction)
 }
+
+// A change made through the request wrapper reaches the request's ext only
+// when the wrapper is rebuilt, so the rule rebuilds the wrapper before it
+// scans. A label set that way is left out for an unpaired module.
+func TestTDLAnalyticsLabelSetThroughWrapper(t *testing.T) {
+	runner, recorders := newTestTDLAnalytics(analyticsStubPairs{"paired.example": true})
+	rw := analyticsTestRequest(false)
+	userExt, err := rw.GetUserExt()
+	require.NoError(t, err)
+	userExt.SetEid(&[]openrtb2.EID{{Source: "labeled.example", UIDs: []openrtb2.UID{{ID: "z"}},
+		Ext: json.RawMessage(`{"tdl":["` + analyticsTestTDL + `"]}`)}})
+	require.NotContains(t, string(rw.User.Ext), "labeled.example", "the label is only in the wrapper")
+
+	runner.LogAuctionObject(&analytics.AuctionObject{RequestWrapper: rw}, privacy.ActivityControl{})
+
+	unpaired := recorders["unpaired1"].auction
+	require.NotNil(t, unpaired)
+	require.NoError(t, unpaired.RebuildRequest())
+	assert.NotContains(t, string(unpaired.User.Ext), "labeled.example", "the unpaired module doesn't get it")
+	assert.Contains(t, string(recorders["paired"].auction.User.Ext), "labeled.example", "the paired module does")
+}
