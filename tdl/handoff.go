@@ -1,0 +1,216 @@
+package tdl
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+)
+
+// ErrWithheld means the data a receiver would get is itself an element the
+// receiver may not get, so the receiver gets nothing.
+var ErrWithheld = errors.New("tdl: the data carries a TDL the receiver is not paired for")
+
+// HandOff applies the TDL rule to one hand-off of request data, such as the
+// requests of the bidders in one auction.
+//
+// Scan makes one pass over the data and finds every element labeled with
+// TDLs. When it finds none, every receiver gets the data itself and nothing
+// more is done. Otherwise each receiver's version leaves out every element
+// carrying a TDL for which the receiver and the publisher are not a pair.
+// Receivers that may get the same labeled elements get the same version,
+// built once, and a version copies only the containers on the path to each
+// element it leaves out. Everything else is shared with the data.
+//
+// A HandOff is for one hand-off and one goroutine. Its versions share
+// containers with the data, so neither may be changed once versions are
+// made.
+type HandOff struct {
+	pairs     Pairs
+	publisher string
+
+	sets  [][]string
+	index map[string]int
+
+	scanned       map[identity]*node
+	scannedSlices map[identity]*sliceNode
+	versions      map[versionKey]reflect.Value
+	paired        map[pairKey]bool
+	all           bitset
+	copies        int
+}
+
+type pairKey struct {
+	tdl      string
+	receiver string
+}
+
+// NewHandOff starts a hand-off of data from the publisher with the given
+// primary organization domain. With nil pairs, or no publisher domain, no
+// receiver is a pair for any TDL.
+func NewHandOff(pairs Pairs, publisherDomain string) *HandOff {
+	return &HandOff{
+		pairs:         pairs,
+		publisher:     normalizeDomain(publisherDomain),
+		index:         make(map[string]int),
+		scanned:       make(map[identity]*node),
+		scannedSlices: make(map[identity]*sliceNode),
+		versions:      make(map[versionKey]reflect.Value),
+		paired:        make(map[pairKey]bool),
+	}
+}
+
+// Scan finds the labeled elements in data, a pointer to a struct such as an
+// *openrtb2.BidRequest, and reports whether there are any. An ext that may
+// hold a label and isn't valid JSON can't be judged, so Scan returns an
+// error for it.
+func (h *HandOff) Scan(data any) (bool, error) {
+	n, err := h.scanPointer(reflect.ValueOf(data))
+	if err != nil {
+		return false, err
+	}
+	if n == nil {
+		return false, nil
+	}
+	h.all.union(n.mask)
+	return true, nil
+}
+
+// Labeled reports whether any data scanned so far carries a label.
+func (h *HandOff) Labeled() bool {
+	return !h.all.empty()
+}
+
+// Copies reports how many containers the versions made so far copied.
+func (h *HandOff) Copies() int {
+	return h.copies
+}
+
+func (h *HandOff) setIndex(tdls []string) int {
+	key := setKey(tdls)
+	if i, ok := h.index[key]; ok {
+		return i
+	}
+	i := len(h.sets)
+	h.sets = append(h.sets, tdls)
+	h.index[key] = i
+	return i
+}
+
+// Receiver is a party that gets data in the hand-off, named by its primary
+// organization domain.
+type Receiver struct {
+	h       *HandOff
+	domain  string
+	decided bitset
+	allowed bitset
+}
+
+// Receiver returns the receiver with the given primary organization domain.
+// A receiver with no domain is never a pair for any TDL.
+func (h *HandOff) Receiver(domain string) *Receiver {
+	return &Receiver{h: h, domain: normalizeDomain(domain)}
+}
+
+// allowedSets returns the TDL sets found so far whose elements the receiver
+// may get, meaning the receiver and the publisher are a pair for every TDL
+// in the set.
+func (r *Receiver) allowedSets() bitset {
+	for i, tdls := range r.h.sets {
+		if r.decided.has(i) {
+			continue
+		}
+		r.decided.add(i)
+		if r.h.pairedForAll(tdls, r.domain) {
+			r.allowed.add(i)
+		}
+	}
+	return r.allowed
+}
+
+func (h *HandOff) pairedForAll(tdls []string, receiver string) bool {
+	if h.pairs == nil || h.publisher == "" || receiver == "" || len(tdls) == 0 {
+		return false
+	}
+	for _, tdl := range tdls {
+		key := pairKey{tdl: tdl, receiver: receiver}
+		ok, known := h.paired[key]
+		if !known {
+			ok = h.pairs.Paired(tdl, receiver, h.publisher)
+			h.paired[key] = ok
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Group names the version of the scanned data the receiver gets. Two
+// receivers with the same group get the same version.
+func (r *Receiver) Group() any {
+	return r.allowedSets().intersect(r.h.all).key()
+}
+
+// Version returns the receiver's version of data, a pointer to a struct.
+// It is data itself where the receiver may get every labeled element in it,
+// and nil with ErrWithheld where data is itself an element the receiver may
+// not get. Data not scanned before is scanned first.
+func Version[T any](r *Receiver, data *T) (*T, error) {
+	h := r.h
+	v := reflect.ValueOf(data)
+	if data == nil {
+		return nil, nil
+	}
+	n, err := h.scanPointer(v)
+	if err != nil {
+		return nil, err
+	}
+	if n == nil {
+		return data, nil
+	}
+	h.all.union(n.mask)
+	out, err := h.versionPointer(v, n, r.allowedSets())
+	if err != nil {
+		return nil, err
+	}
+	if out.IsNil() {
+		return nil, ErrWithheld
+	}
+	return out.Interface().(*T), nil
+}
+
+func normalizeDomain(domain string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+}
+
+// Body applies the rule to JSON bytes about to be sent to the receiver,
+// such as the body of a bidder's HTTP request, and returns them with every
+// element the receiver may not get left out. Bytes holding no label are
+// returned as they are after a byte search. Bytes that may hold a label but
+// aren't valid JSON can't be judged, so Body returns an error for them, and
+// ErrWithheld where the whole body is an element the receiver may not get.
+//
+// Body is safe to call from the receiver's own goroutine while other
+// receivers of the same hand-off call theirs, as long as the Pairs is.
+func (r *Receiver) Body(body []byte) ([]byte, error) {
+	if !mayHoldLabel(body) {
+		return body, nil
+	}
+	h := NewHandOff(r.h.pairs, r.h.publisher)
+	n, err := h.scanJSON(body, false)
+	if err != nil {
+		return nil, err
+	}
+	if n == nil {
+		return body, nil
+	}
+	own := h.Receiver(r.domain)
+	out, removed, err := h.versionJSON(body, n, own.allowedSets())
+	if err != nil {
+		return nil, err
+	}
+	if removed {
+		return nil, ErrWithheld
+	}
+	return out, nil
+}
